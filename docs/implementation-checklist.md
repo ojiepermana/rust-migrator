@@ -165,18 +165,18 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 
 - [x] Definisikan event envelope untuk insert/update/delete dengan table, source key, payload, timestamp/order, dan source id.
 - [x] Implement reader JSONL untuk `cdc --events f.jsonl`.
-- [ ] Implement delta apply yang selalu mencari mapping existing sebelum menulis FK target.
-- [ ] Untuk insert parent baru, buat mapping via PostgreSQL `uuidv7()` dan conflict-safe.
+- [x] Implement delta apply yang selalu mencari mapping existing sebelum menulis FK target.
+- [x] Untuk insert parent baru, buat mapping via PostgreSQL `uuidv7()` dan conflict-safe.
 - [ ] Untuk child/detail event, tolak atau tahan event bila mapping parent belum ada sesuai kontrak Go.
-- [ ] Jadikan delete event anomaly default kecuali explicit allow dikonfigurasi.
-- [ ] Implement idempotent replay; event yang sama tidak boleh membuat duplikasi atau remap salah.
-- [ ] Gate: replay CDC dua kali menghasilkan target dan mapping yang sama.
+- [x] Jadikan delete event anomaly default kecuali explicit allow dikonfigurasi.
+- [x] Implement idempotent replay; event yang sama tidak boleh membuat duplikasi atau remap salah.
+- [x] Gate: replay CDC dua kali menghasilkan target dan mapping yang sama.
 
 ### `crates/offline`
 
-- [ ] Implement `export --export-dir D` untuk menulis chunk MySQL ke file COPY tanpa buffering penuh.
-- [ ] Tulis manifest berisi config fingerprint, table, chunk key, boundary, row count, checksum/metadata minimum, dan source id.
-- [ ] Implement copy-format writer/reader yang kompatibel dengan PostgreSQL COPY path.
+- [x] Implement `export --export-dir D` untuk menulis chunk MySQL ke file COPY tanpa buffering penuh.
+- [x] Tulis manifest berisi config fingerprint, table, chunk key, boundary, row count, checksum/metadata minimum, dan source id.
+- [x] Implement copy-format writer/reader yang kompatibel dengan PostgreSQL COPY path.
 - [ ] Implement `import --export-dir D` yang resumable dan memakai jobs repository untuk checkpoint.
 - [x] Validasi manifest sebelum import: config/table/chunk/source harus cocok.
 - [ ] Pastikan import tetap masuk lifecycle staging -> mapping -> target -> validation, bukan bypass mapping.
@@ -213,7 +213,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] State transition table/chunk job dan progress-rank atau `AtLeast` resume semantics.
 - [ ] Scheduler limiter calculation untuk global, independent, per-class table, dan per-class chunk.
 - [x] `.env` parsing dan `connection.yaml` resolution dengan precedence `env -> connection.yaml -> error`.
-- [ ] Offline manifest dan copy-format writer/reader.
+- [x] Offline manifest dan copy-format writer/reader.
 - [ ] Progress renderer, status snapshot, masking secret, dan structured log field wajib.
 - [x] CLI scaffolder `init` idempoten dan destructive guard untuk `cutover`/`rollback`.
 
@@ -227,7 +227,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [ ] Aggregate amount tetap sama setelah transform.
 - [ ] Injected failure lalu `resume` hanya mengulang fase/chunk belum selesai dan tidak menduplikasi target row.
 - [ ] Rerun `prepare`, `run`, `resume`, `validate`, `import`, dan `cdc` tetap idempoten.
-- [ ] CDC replay dua kali memakai mapping existing dan tidak memasukkan old id ke FK target.
+- [x] CDC replay dua kali memakai mapping existing dan tidak memasukkan old id ke FK target.
 - [ ] Offline `export`/`import` menghasilkan validation report yang sama dengan online run.
 - [ ] `cutover` dan `rollback` menolak jalan tanpa `--allow-destructive`.
 
@@ -248,7 +248,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [ ] `run` pada fixture kecil menghasilkan target row count, relasi, dan validation report yang sama dengan Go.
 - [ ] `resume` setelah kegagalan buatan hanya memproses ulang chunk atau fase yang belum selesai.
 - [ ] Menjalankan `run` dua kali tidak menghasilkan duplikasi target atau remap baru.
-- [ ] CDC memakai mapping existing dan tidak pernah menulis old id ke FK target.
+- [x] CDC memakai mapping existing dan tidak pernah menulis old id ke FK target.
 - [ ] Offline `export` dan `import` menyelesaikan migrasi dengan hasil validasi yang sama.
 - [ ] `cutover` dan `rollback` transactional, guarded, dan tidak menghapus mapping/staging/audit otomatis.
 - [ ] Log dan output operator tidak membocorkan DSN, password, atau token.

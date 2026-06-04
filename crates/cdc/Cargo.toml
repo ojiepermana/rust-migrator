@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+migrator-config = { path = "../config" }
+migrator-postgres-target = { path = "../postgres_target" }
+migrator-sqlbuilder = { path = "../sqlbuilder" }
+postgres.workspace = true
 serde.workspace = true
 serde_json = "1.0"
 thiserror.workspace = true

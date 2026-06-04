@@ -79,6 +79,14 @@ pub struct LoadIntoTargetSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertIntoTargetSpec {
+    pub staging_table: String,
+    pub target_table: String,
+    pub columns: Vec<LoadColumnSpec>,
+    pub conflict_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadColumnSpec {
     pub target_column: String,
     pub expression: LoadValueExpression,
@@ -114,6 +122,8 @@ pub enum SqlBuilderError {
     UnsafeIdentifier { value: String },
     #[error("{context} requires at least one column")]
     MissingColumns { context: &'static str },
+    #[error("target upsert requires at least one conflict column")]
+    MissingConflictColumns,
     #[error("expression `{sql}` references {{source}} but source_column is missing")]
     MissingExpressionSource { sql: String },
 }
@@ -284,6 +294,52 @@ pub fn build_copy_into_staging_sql(spec: &CopyIntoStagingSpec) -> Result<String,
 }
 
 pub fn build_load_into_target_sql(spec: &LoadIntoTargetSpec) -> Result<String, SqlBuilderError> {
+    let rendered = render_target_insert_select(spec)?;
+
+    Ok(rendered.sql)
+}
+
+pub fn build_upsert_into_target_sql(spec: &UpsertIntoTargetSpec) -> Result<String, SqlBuilderError> {
+    if spec.conflict_columns.is_empty() {
+        return Err(SqlBuilderError::MissingConflictColumns);
+    }
+
+    let rendered = render_target_insert_select(&LoadIntoTargetSpec {
+        staging_table: spec.staging_table.clone(),
+        target_table: spec.target_table.clone(),
+        columns: spec.columns.clone(),
+    })?;
+    let conflict_columns = spec
+        .conflict_columns
+        .iter()
+        .map(|column| quote_postgres_identifier(column))
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    let update_assignments = spec
+        .columns
+        .iter()
+        .filter(|column| !spec.conflict_columns.iter().any(|conflict| conflict == &column.target_column))
+        .map(|column| {
+            let target_column = quote_postgres_identifier(&column.target_column)?;
+            Ok(format!("{target_column} = EXCLUDED.{target_column}"))
+        })
+        .collect::<Result<Vec<_>, SqlBuilderError>>()?;
+
+    if update_assignments.is_empty() {
+        return Ok(format!(
+            "{} ON CONFLICT ({conflict_columns}) DO NOTHING",
+            rendered.sql
+        ));
+    }
+
+    Ok(format!(
+        "{} ON CONFLICT ({conflict_columns}) DO UPDATE SET {}",
+        rendered.sql,
+        update_assignments.join(", ")
+    ))
+}
+
+fn render_target_insert_select(spec: &LoadIntoTargetSpec) -> Result<RenderedTargetInsert, SqlBuilderError> {
     if spec.columns.is_empty() {
         return Err(SqlBuilderError::MissingColumns {
             context: "target load",
@@ -357,7 +413,20 @@ pub fn build_load_into_target_sql(spec: &LoadIntoTargetSpec) -> Result<String, S
         sql.push_str(&join_clauses.join(" "));
     }
 
-    Ok(sql)
+    Ok(RenderedTargetInsert {
+        sql,
+        target_columns: spec
+            .columns
+            .iter()
+            .map(|column| column.target_column.clone())
+            .collect(),
+    })
+}
+
+struct RenderedTargetInsert {
+    sql: String,
+    #[allow(dead_code)]
+    target_columns: Vec<String>,
 }
 
 fn quote_identifier_parts(input: &str, quote_char: char) -> Result<String, SqlBuilderError> {
@@ -563,6 +632,37 @@ mod tests {
     }
 
     #[test]
+    fn builds_upsert_into_target_sql() -> Result<(), Box<dyn std::error::Error>> {
+        let upsert = build_upsert_into_target_sql(&UpsertIntoTargetSpec {
+            staging_table: "staging.users".to_string(),
+            target_table: "public.users".to_string(),
+            conflict_columns: vec!["id".to_string()],
+            columns: vec![
+                LoadColumnSpec {
+                    target_column: "id".to_string(),
+                    expression: LoadValueExpression::PrimaryKeyMapping {
+                        mapping_table: "migration.map_users".to_string(),
+                        source_column: "id_user".to_string(),
+                        mapping_old_column: "old_id_user".to_string(),
+                        mapping_new_column: "new_user_id".to_string(),
+                    },
+                },
+                LoadColumnSpec {
+                    target_column: "name".to_string(),
+                    expression: LoadValueExpression::StagingColumn {
+                        source_column: "name".to_string(),
+                    },
+                },
+            ],
+        })?;
+
+        assert!(upsert.contains("INSERT INTO \"public\".\"users\" (\"id\", \"name\")"));
+        assert!(upsert.contains("LEFT JOIN \"migration\".\"map_users\" AS pk_map_0 ON pk_map_0.\"old_id_user\" = staging.\"id_user\""));
+        assert!(upsert.contains("ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\""));
+        Ok(())
+    }
+
+    #[test]
     fn rejects_source_placeholder_without_source_column() {
         let error = build_load_into_target_sql(&LoadIntoTargetSpec {
             staging_table: "staging.users".to_string(),
@@ -583,5 +683,23 @@ mod tests {
                 sql: "ROUND({source})::integer".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn rejects_upsert_without_conflict_columns() {
+        let error = build_upsert_into_target_sql(&UpsertIntoTargetSpec {
+            staging_table: "staging.users".to_string(),
+            target_table: "public.users".to_string(),
+            conflict_columns: Vec::new(),
+            columns: vec![LoadColumnSpec {
+                target_column: "id".to_string(),
+                expression: LoadValueExpression::StagingColumn {
+                    source_column: "id".to_string(),
+                },
+            }],
+        })
+        .expect_err("missing conflict columns should fail");
+
+        assert_eq!(error, SqlBuilderError::MissingConflictColumns);
     }
 }

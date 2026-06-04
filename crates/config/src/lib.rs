@@ -158,6 +158,14 @@ pub enum MigrationGroupStrategy {
     LoadAllMappingFirst,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CdcDeletePolicy {
+    #[default]
+    Block,
+    Apply,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TableConfig {
@@ -171,11 +179,18 @@ pub struct TableConfig {
     pub staging_schema: Option<String>,
     pub target_schema: Option<String>,
     pub mapping_schema: Option<String>,
+    pub cdc: CdcConfig,
     pub primary_key: Option<PrimaryKeyConfig>,
     pub mapping: Option<MappingConfig>,
     pub chunk: Option<ChunkConfig>,
     pub foreign_keys: Vec<ForeignKeyConfig>,
     pub columns: Vec<ColumnConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CdcConfig {
+    pub delete_policy: CdcDeletePolicy,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -851,6 +866,13 @@ impl TableMode {
     }
 }
 
+impl TableConfig {
+    #[must_use]
+    pub const fn cdc_delete_policy(&self) -> CdcDeletePolicy {
+        self.cdc.delete_policy
+    }
+}
+
 fn load_config_inner(path: &Path, visited: &mut BTreeSet<PathBuf>) -> Result<MigrationConfig, ConfigError> {
     let canonical_path = fs::canonicalize(path).map_err(|source| ConfigError::Read {
         path: path.to_path_buf(),
@@ -1181,6 +1203,36 @@ mod tests {
 
         assert!(error.to_string().contains("unknown mysql source `archive`"));
     }
+
+        #[test]
+        fn loads_cdc_delete_policy() -> Result<(), ConfigError> {
+                let yaml = r#"
+project: { name: demo }
+runtime: { max_parallel_tables: 1 }
+mysql: { dsn_env: MYSQL_DSN }
+postgres: { dsn_env: POSTGRES_DSN }
+resource_classes:
+    small: { max_parallel_tables: 1, max_parallel_chunks: 1 }
+tables:
+    users_apply:
+        source_table: users
+        target_table: users
+        mode: cdc_apply
+        resource_class: small
+        cdc:
+            delete_policy: apply
+        columns:
+            - { source: id, target: id, kind: direct }
+"#;
+
+                let config = load_config_str(yaml)?;
+
+                assert_eq!(
+                        config.tables.get("users_apply").map(TableConfig::cdc_delete_policy),
+                        Some(CdcDeletePolicy::Apply)
+                );
+                Ok(())
+        }
 
     #[test]
     fn merges_includes_in_deterministic_order() -> Result<(), Box<dyn std::error::Error>> {

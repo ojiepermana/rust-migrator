@@ -5,9 +5,9 @@ use std::env;
 use migrator_config::{ColumnKind, MigrationConfig, TableConfig, TableMode};
 use migrator_sqlbuilder::{
 	build_copy_into_staging_sql, build_create_mapping_table_sql, build_create_staging_table_sql,
-	build_load_into_target_sql, build_mapping_upsert_sql, CopyIntoStagingSpec, LoadColumnSpec,
-	LoadIntoTargetSpec, LoadValueExpression, MappingTableSpec, MappingUpsertSpec, SqlBuilderError,
-	StagingColumnSpec, StagingTableSpec,
+	build_load_into_target_sql, build_mapping_upsert_sql, build_upsert_into_target_sql,
+	CopyIntoStagingSpec, LoadColumnSpec, LoadIntoTargetSpec, LoadValueExpression, MappingTableSpec,
+	MappingUpsertSpec, SqlBuilderError, StagingColumnSpec, StagingTableSpec, UpsertIntoTargetSpec,
 };
 use thiserror::Error;
 
@@ -67,6 +67,15 @@ pub struct LoadContract {
 	pub target_columns: Vec<String>,
 	pub requires_mapping: bool,
 	pub analyze_after_load: bool,
+	pub sql: String,
+}
+
+/// Target-side upsert contract used by CDC replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdcApplyContract {
+	pub staging_table: String,
+	pub target_table: String,
+	pub conflict_columns: Vec<String>,
 	pub sql: String,
 }
 
@@ -153,6 +162,8 @@ pub enum TargetOperation {
 pub enum TargetPlanError {
 	#[error("unknown table `{table}`")]
 	UnknownTable { table: String },
+	#[error("table `{table}` is missing a target conflict key for cdc_apply")]
+	MissingCdcConflictKey { table: String },
 	#[error("postgres block is missing from config")]
 	MissingPostgres,
 	#[error("postgres.dsn_env is missing")]
@@ -370,6 +381,40 @@ pub fn build_table_plan(config: &MigrationConfig, table_name: &str) -> Result<Ta
 	})
 }
 
+/// Build the target upsert contract used by CDC replay for a table.
+///
+/// # Errors
+///
+/// Returns [`TargetPlanError`] when the table is unknown or lacks a usable conflict key.
+pub fn build_cdc_apply_contract(config: &MigrationConfig, table_name: &str) -> Result<CdcApplyContract, TargetPlanError> {
+	let Some(table) = config.tables.get(table_name) else {
+		return Err(TargetPlanError::UnknownTable {
+			table: table_name.to_string(),
+		});
+	};
+	let target_plan = build_table_plan(config, table_name)?;
+	let conflict_columns = cdc_conflict_columns(table)
+		.into_iter()
+		.collect::<Vec<_>>();
+	if conflict_columns.is_empty() {
+		return Err(TargetPlanError::MissingCdcConflictKey {
+			table: table_name.to_string(),
+		});
+	}
+
+	Ok(CdcApplyContract {
+		staging_table: target_plan.staging_table.clone(),
+		target_table: target_plan.target_table.clone(),
+		conflict_columns: conflict_columns.clone(),
+		sql: build_upsert_into_target_sql(&UpsertIntoTargetSpec {
+			staging_table: target_plan.staging_table,
+			target_table: target_plan.target_table,
+			columns: load_columns(table, target_plan.mapping_contract.as_ref()),
+			conflict_columns,
+		})?,
+	})
+}
+
 fn staging_columns(table: &TableConfig) -> Vec<StagingColumn> {
 	let mut columns = Vec::new();
 
@@ -519,6 +564,21 @@ fn mapping_source_column(table: &TableConfig) -> String {
 		.unwrap_or_else(|| mapping_old_column(table))
 }
 
+fn cdc_conflict_columns(table: &TableConfig) -> Vec<String> {
+	table
+		.primary_key
+		.as_ref()
+		.map(|primary_key| vec![primary_key.target.clone()])
+		.or_else(|| {
+			table
+				.columns
+				.iter()
+				.find(|column| matches!(column.kind, Some(ColumnKind::PrimaryKeyMapping)))
+				.map(|column| vec![column.target.clone()])
+		})
+		.unwrap_or_default()
+}
+
 fn mapping_old_column(table: &TableConfig) -> String {
 	table
 		.mapping
@@ -649,6 +709,32 @@ mod tests {
 			operation,
 			TargetOperation::CopyIntoStaging { contract } if contract.batch_size == DEFAULT_COPY_BATCH_SIZE
 		)));
+		Ok(())
+	}
+
+	#[test]
+	fn builds_cdc_apply_contract_with_on_conflict_sql() -> Result<(), Box<dyn std::error::Error>> {
+		let config = load_config_str(&base_config(
+			r#"
+  users_apply:
+    source_table: users
+    target_table: users
+    mysql_source: default
+    mode: cdc_apply
+    resource_class: small
+    primary_key: { source: id_user, target: id }
+    mapping: { table: migration.map_users, old_column: old_id_user, new_column: new_user_id }
+    columns:
+      - { source: id_user, target: id, kind: primary_key_mapping }
+      - { source: name, target: name, kind: direct }
+"#,
+		))?;
+
+		let contract = build_cdc_apply_contract(&config, "users_apply")?;
+
+		assert_eq!(contract.conflict_columns, vec!["id"]);
+		assert!(contract.sql.contains("ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\""));
+		assert!(contract.sql.contains("LEFT JOIN \"migration\".\"map_users\" AS pk_map_0"));
 		Ok(())
 	}
 

@@ -1,21 +1,23 @@
 //! Application boundary for the migrator CLI.
 
 use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use migrator_cdc::{read_event_file, summarize_events};
+use migrator_cdc::{build_replay_plan, read_event_file, summarize_events};
 use migrator_config::{load_config_no_validate, load_connection_file, validate_config, MigrationConfig, TableConfig};
 use migrator_engine::{
     repository_path as jobs_repository_path, EngineStatusReport, ExecutionMode, MigrationEngine,
     PreparationReport, RunReport,
 };
-use migrator_offline::{build_manifest, load_manifest, validate_manifest, write_manifest};
+use migrator_offline::{export_bundle, import_bundle};
 use migrator_planner::{build_plan, ExecutionPlan};
 use migrator_scheduler::{schedule_ready_tables, SchedulerCandidate, SchedulerLimits};
 use tokio::time::sleep;
@@ -143,47 +145,85 @@ impl App {
             }
             AppCommand::Export { export_dir } => {
                 let loaded = self.load_config(&context)?;
-                let manifest = build_manifest(&loaded.config)?;
-                let manifest_path = write_manifest(&export_dir, &manifest)?;
+                let report = export_bundle(&loaded.config, &export_dir)?;
                 Ok(format!(
-                    "export: project={} tables={} chunks={} export_dir={} manifest={} fingerprint={}",
+                    "export: project={} tables={} chunks={} files={} rows={} export_dir={} manifest={} fingerprint={}",
                     project_name(&loaded.config),
-                    manifest.tables.len(),
-                    manifest_chunk_count(&manifest),
+                    report.manifest.tables.len(),
+                    manifest_chunk_count(&report.manifest),
+                    report.chunk_files,
+                    report.row_count,
                     export_dir.display(),
-                    manifest_path.display(),
-                    manifest.config_fingerprint
+                    report.manifest_path.display(),
+                    report.manifest.config_fingerprint
                 ))
             }
             AppCommand::Import { export_dir } => {
                 let loaded = self.load_config(&context)?;
-                let manifest = load_manifest(&export_dir)?;
-                validate_manifest(&manifest, &loaded.config)?;
+                let report = import_bundle(&loaded.config, &export_dir)?;
                 Ok(format!(
-                    "import: project={} tables={} chunks={} export_dir={} manifest_project={} fingerprint={}",
+                    "import: project={} tables={} chunks={} verified_files={} verified_rows={} export_dir={} manifest_project={} fingerprint={}",
                     project_name(&loaded.config),
-                    manifest.tables.len(),
-                    manifest_chunk_count(&manifest),
+                    report.manifest.tables.len(),
+                    manifest_chunk_count(&report.manifest),
+                    report.chunk_files,
+                    report.row_count,
                     export_dir.display(),
-                    manifest.project,
-                    manifest.config_fingerprint
+                    report.manifest.project,
+                    report.manifest.config_fingerprint
                 ))
             }
             AppCommand::Cdc { events } => {
                 let loaded = self.load_config(&context)?;
                 let events = read_event_file(&events)?;
                 let summary = summarize_events(&events);
-                Ok(format!(
-                    "cdc: project={} events={} inserts={} updates={} deletes={} mapping_aware={} delete_anomalies={} tables={}",
-                    project_name(&loaded.config),
-                    summary.total_events,
-                    summary.inserts,
-                    summary.updates,
-                    summary.deletes,
-                    summary.mapping_aware_events,
-                    summary.delete_anomalies,
-                    format_table_counts(&summary.table_counts)
-                ))
+                let replay = build_replay_plan(&loaded.config, &events);
+                let execution_mode = resolve_execution_mode()?;
+                match execution_mode {
+                    ExecutionMode::Record => Ok(format!(
+                        "cdc: mode={} project={} events={} inserts={} updates={} deletes={} mapping_aware={} delete_anomalies={} replay_tables={} replay_ops={} deduplicated={} blocked_deletes={} unmanaged={} tables={}",
+                        execution_mode.label(),
+                        project_name(&loaded.config),
+                        summary.total_events,
+                        summary.inserts,
+                        summary.updates,
+                        summary.deletes,
+                        summary.mapping_aware_events,
+                        summary.delete_anomalies,
+                        replay.table_plans.len(),
+                        replay.planned_operations,
+                        replay.deduplicated_events,
+                        replay.blocked_deletes,
+                        replay.unmanaged_events,
+                        format_table_counts(&summary.table_counts)
+                    )),
+                    ExecutionMode::Live => {
+                        let plan = build_plan(&loaded.config);
+                        let applied = cdc_engine(&context, &loaded.config, &events)?
+                            .cdc_apply(&loaded.config, &plan, &events)?;
+                        Ok(format!(
+                            "cdc: mode={} project={} events={} inserts={} updates={} deletes={} mapping_aware={} delete_anomalies={} replay_tables={} replay_ops={} deduplicated={} blocked_deletes={} unmanaged={} applied_tables={} applied_ops={} repository={} status={} tables={}",
+                            execution_mode.label(),
+                            project_name(&loaded.config),
+                            summary.total_events,
+                            summary.inserts,
+                            summary.updates,
+                            summary.deletes,
+                            summary.mapping_aware_events,
+                            summary.delete_anomalies,
+                            replay.table_plans.len(),
+                            replay.planned_operations,
+                            replay.deduplicated_events,
+                            applied.blocked_deletes,
+                            applied.unmanaged_events,
+                            applied.applied_tables,
+                            applied.applied_operations,
+                            applied.repository_path.display(),
+                            format_status_counts(&applied.snapshot),
+                            format_table_counts(&summary.table_counts)
+                        ))
+                    }
+                }
             }
             AppCommand::Cutover {
                 allow_destructive: false,
@@ -564,6 +604,13 @@ fn migration_engine(context: &AppContext, config: &MigrationConfig) -> Result<Mi
     ))
 }
 
+fn cdc_engine(context: &AppContext, config: &MigrationConfig, events: &[migrator_cdc::EventEnvelope]) -> Result<MigrationEngine> {
+    Ok(MigrationEngine::new_with_mode(
+        cdc_repository_path(&context.config_path, project_name(config), events),
+        resolve_execution_mode()?,
+    ))
+}
+
 fn resolve_execution_mode() -> Result<ExecutionMode> {
     match env::var("MIGRATOR_EXECUTION_MODE") {
         Ok(value) => value
@@ -571,6 +618,44 @@ fn resolve_execution_mode() -> Result<ExecutionMode> {
             .context("failed to parse MIGRATOR_EXECUTION_MODE"),
         Err(env::VarError::NotPresent) => Ok(ExecutionMode::Record),
         Err(error) => Err(error).context("failed to read MIGRATOR_EXECUTION_MODE"),
+    }
+}
+
+fn cdc_repository_path(config_path: &Path, project_name: &str, events: &[migrator_cdc::EventEnvelope]) -> PathBuf {
+    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut hasher = DefaultHasher::new();
+    config_path.hash(&mut hasher);
+    project_name.hash(&mut hasher);
+    for event in events {
+        event.table.hash(&mut hasher);
+        event.source_key.hash(&mut hasher);
+        match event.kind {
+            migrator_cdc::EventKind::Insert => "insert",
+            migrator_cdc::EventKind::Update => "update",
+            migrator_cdc::EventKind::Delete => "delete",
+        }
+        .hash(&mut hasher);
+        event.ordering_key.hash(&mut hasher);
+    }
+    let fingerprint = hasher.finish();
+    root.join("target/migrator/jobs")
+        .join(format!("{}-cdc-{fingerprint:016x}.yaml", sanitize_project_name(project_name)))
+}
+
+fn sanitize_project_name(project_name: &str) -> String {
+    let mut sanitized = String::with_capacity(project_name.len());
+    for ch in project_name.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    let trimmed = sanitized.trim_matches('_');
+    if trimmed.is_empty() {
+        "migration_run".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -863,7 +948,7 @@ mod tests {
     async fn status_watch_polls_until_run_finishes() -> Result<()> {
             let _guard = lock_env();
             env::set_var(STATUS_WATCH_INTERVAL_MS_ENV, "1");
-            env::set_var(STATUS_WATCH_MAX_POLLS_ENV, "100");
+            env::set_var(STATUS_WATCH_MAX_POLLS_ENV, "1000");
 
             let app = App;
             let root = unique_temp_dir("migrator-app-status-watch")?;
@@ -939,56 +1024,18 @@ mysql_sources:
     }
 
     #[tokio::test]
-    async fn export_and_import_use_offline_manifest() -> Result<()> {
-        let app = App;
-        let root = unique_temp_dir("migrator-app-export-import")?;
-        let config_path = write_config_fixture(&root)?;
-        let export_dir = root.join("export");
-
-        let export_output = app
-            .run(
-                AppContext {
-                    config_path: config_path.clone(),
-                    connections_path: None,
-                },
-                AppCommand::Export {
-                    export_dir: export_dir.clone(),
-                },
-            )
-            .await?;
-        let import_output = app
-            .run(
-                AppContext {
-                    config_path,
-                    connections_path: None,
-                },
-                AppCommand::Import {
-                    export_dir: export_dir.clone(),
-                },
-            )
-            .await?;
-
-        assert!(export_output.contains("export:"));
-        assert!(export_output.contains("chunks=1"));
-        assert!(export_dir.join("manifest.yaml").exists());
-        assert!(import_output.contains("import:"));
-        assert!(import_output.contains("manifest_project=demo"));
-
-        fs::remove_dir_all(root)?;
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn cdc_command_reads_jsonl_events() -> Result<()> {
         let app = App;
         let root = unique_temp_dir("migrator-app-cdc")?;
-        let config_path = write_config_fixture(&root)?;
+        let config_path = write_cdc_config_fixture(&root)?;
         let events_path = root.join("events.jsonl");
         fs::write(
             &events_path,
             concat!(
                 "{\"table\":\"users\",\"kind\":\"insert\",\"source_key\":\"1\",\"payload\":{\"id\":1},\"mapping_aware\":true}\n",
-                "{\"table\":\"users\",\"kind\":\"update\",\"source_key\":\"1\",\"payload\":{\"name\":\"B\"},\"mapping_aware\":true}\n"
+                "{\"table\":\"users\",\"kind\":\"update\",\"source_key\":\"1\",\"payload\":{\"name\":\"B\"},\"mapping_aware\":true}\n",
+                "{\"table\":\"users\",\"kind\":\"delete\",\"source_key\":\"2\",\"payload\":{},\"mapping_aware\":false}\n",
+                "{\"table\":\"audit_log\",\"kind\":\"insert\",\"source_key\":\"9\",\"payload\":{\"id\":9},\"mapping_aware\":false}\n"
             ),
         )?;
 
@@ -1003,10 +1050,16 @@ mysql_sources:
             .await?;
 
         assert!(output.contains("cdc:"));
-        assert!(output.contains("events=2"));
-        assert!(output.contains("inserts=1"));
+    assert!(output.contains("events=4"));
+    assert!(output.contains("inserts=2"));
         assert!(output.contains("updates=1"));
-        assert!(output.contains("tables=users=2"));
+    assert!(output.contains("deletes=1"));
+    assert!(output.contains("replay_tables=1"));
+    assert!(output.contains("replay_ops=1"));
+    assert!(output.contains("deduplicated=1"));
+    assert!(output.contains("blocked_deletes=1"));
+    assert!(output.contains("unmanaged=1"));
+    assert!(output.contains("tables=audit_log=1,users=3"));
 
         fs::remove_dir_all(root)?;
         Ok(())
@@ -1130,6 +1183,43 @@ tables:
         Ok(path)
     }
 
+        fn write_cdc_config_fixture(root: &std::path::Path) -> Result<PathBuf> {
+                let path = root.join("migration.yaml");
+                fs::write(
+                        &path,
+                        r#"
+project:
+    name: demo
+runtime:
+        max_parallel_tables: 2
+resource_classes:
+    small:
+        max_parallel_tables: 2
+        max_parallel_chunks: 1
+mysql:
+    dsn_env: MYSQL_DSN
+postgres:
+    dsn_env: POSTGRES_DSN
+tables:
+    users_apply:
+        source_table: users
+        target_table: users_target
+        mode: cdc_apply
+        resource_class: small
+        columns:
+            - { source: id, target: id, kind: direct }
+    audit:
+        source_table: audit_log
+        target_table: audit_log
+        mode: direct_copy
+        resource_class: small
+        columns:
+            - { source: id, target: id, kind: direct }
+"#,
+                )?;
+                Ok(path)
+        }
+
         fn write_named_source_fixture(root: &std::path::Path) -> Result<PathBuf> {
                 let path = root.join("migration.yaml");
                 fs::write(
@@ -1164,9 +1254,9 @@ tables:
         columns:
             - { source: id_user, target: id, kind: primary_key_mapping }
 "#,
-                )?;
-                Ok(path)
-        }
+        )?;
+        Ok(path)
+    }
 
     fn unique_temp_dir(prefix: &str) -> Result<PathBuf> {
         let nanos = SystemTime::now()

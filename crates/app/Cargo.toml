@@ -15,4 +15,6 @@ migrator-scheduler = { path = "../scheduler" }
 tokio.workspace = true
 
 [dev-dependencies]
+mysql.workspace = true
+postgres.workspace = true
 tokio.workspace = true

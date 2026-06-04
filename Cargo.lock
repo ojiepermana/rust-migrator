@@ -824,6 +824,8 @@ dependencies = [
  "migrator-offline",
  "migrator-planner",
  "migrator-scheduler",
+ "mysql",
+ "postgres",
  "tokio",
 ]
 
@@ -831,6 +833,10 @@ dependencies = [
 name = "migrator-cdc"
 version = "0.1.0"
 dependencies = [
+ "migrator-config",
+ "migrator-postgres-target",
+ "migrator-sqlbuilder",
+ "postgres",
  "serde",
  "serde_json",
  "thiserror",
@@ -864,6 +870,7 @@ dependencies = [
 name = "migrator-engine"
 version = "0.1.0"
 dependencies = [
+ "migrator-cdc",
  "migrator-config",
  "migrator-jobs",
  "migrator-mysql-source",
@@ -873,6 +880,7 @@ dependencies = [
  "migrator-validator",
  "mysql",
  "postgres",
+ "serde_json",
  "thiserror",
 ]
 
@@ -912,6 +920,7 @@ version = "0.1.0"
 dependencies = [
  "migrator-config",
  "migrator-mysql-source",
+ "mysql",
  "serde",
  "serde_yaml",
  "thiserror",

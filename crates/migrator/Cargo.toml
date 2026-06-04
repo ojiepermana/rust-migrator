@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+migrator-cdc = { path = "../cdc" }
 migrator-config = { path = "../config" }
 migrator-jobs = { path = "../jobs" }
 migrator-mysql-source = { path = "../mysql_source" }
@@ -14,3 +15,6 @@ migrator-validator = { path = "../validator" }
 mysql.workspace = true
 postgres.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json = "1.0"

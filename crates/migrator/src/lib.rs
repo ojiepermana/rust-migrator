@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use migrator_cdc::{build_apply_plan, build_delete_sqls, build_staging_insert_sql, EventEnvelope, TableApplyPlan};
 use migrator_config::MigrationConfig;
 use migrator_jobs::{FileJobsRepository, JobRun, JobsError, JobsRepository, Status, StatusSnapshot, TableJob, TableJobSeed};
 use migrator_mysql_source::{
@@ -115,6 +116,23 @@ pub struct RunReport {
     pub executed_tables: Vec<String>,
     pub blocked_tables: Vec<String>,
     pub executed_chunks: usize,
+    pub snapshot: StatusSnapshot,
+}
+
+/// Operator-facing summary returned by CDC replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdcRunReport {
+    pub repository_path: PathBuf,
+    pub execution_mode: ExecutionMode,
+    pub execution_log_path: PathBuf,
+    pub replay_tables: usize,
+    pub replay_operations: usize,
+    pub applied_tables: usize,
+    pub applied_operations: usize,
+    pub blocked_deletes: usize,
+    pub unmanaged_events: usize,
+    pub executed_tables: Vec<String>,
+    pub blocked_tables: Vec<String>,
     pub snapshot: StatusSnapshot,
 }
 
@@ -271,6 +289,115 @@ impl MigrationEngine {
         let run = self.load_or_prepare_run(config, &table_plans)?;
         Ok(EngineStatusReport {
             repository_path: self.repository.path().to_path_buf(),
+            snapshot: run.snapshot(),
+        })
+    }
+
+    /// Apply a batch of CDC events using the shared checkpoint lifecycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] when the CDC apply plan cannot be built,
+    /// checkpoint state cannot be updated, or PostgreSQL execution fails.
+    pub fn cdc_apply(
+        &self,
+        config: &MigrationConfig,
+        plan: &ExecutionPlan,
+        events: &[EventEnvelope],
+    ) -> Result<CdcRunReport, EngineError> {
+        if !plan.runnable() {
+            return Err(EngineError::PlanNotRunnable);
+        }
+
+        let apply_plan = build_apply_plan(config, events)?;
+        let seeds = build_cdc_job_seeds(config, plan, &apply_plan);
+        let mut run = self.repository.load_or_initialize(project_name(config), seeds.clone())?;
+        reconcile_cdc_run(&mut run, &seeds);
+        prepare_cdc_run(&mut run, &seeds);
+        self.repository.save(&run)?;
+
+        if self.execution_mode == ExecutionMode::Live {
+            self.execute_bootstrap(config)?;
+        }
+
+        let mut executed_tables = Vec::new();
+        let mut blocked_tables = BTreeSet::new();
+        let mut applied_tables = 0usize;
+        let mut applied_operations = 0usize;
+        let table_lookup = apply_plan
+            .table_plans
+            .iter()
+            .map(|table_plan| (table_plan.table.clone(), table_plan))
+            .collect::<BTreeMap<_, _>>();
+
+        let mut live_client = if self.execution_mode == ExecutionMode::Live {
+            let connection = resolve_postgres_connection(config)?;
+            Some(Client::connect(&connection.dsn, NoTls).map_err(|source| EngineError::Postgres {
+                table: "cdc_apply".to_string(),
+                source,
+            })?)
+        } else {
+            None
+        };
+
+        for stage in &plan.stages {
+            for node in stage {
+                for table_name in &node.members {
+                    let Some(table_plan) = table_lookup.get(table_name) else {
+                        continue;
+                    };
+                    let Some(job) = run.tables.get(table_name) else {
+                        continue;
+                    };
+                    if matches!(job.status, Status::Done | Status::Skipped | Status::FailedFatal) {
+                        continue;
+                    }
+                    if job.status != Status::Ready {
+                        blocked_tables.insert(table_name.clone());
+                        continue;
+                    }
+
+                    let execution = match self.execution_mode {
+                        ExecutionMode::Record => self.execute_record_cdc_table(&mut run, table_plan),
+                        ExecutionMode::Live => self.execute_live_cdc_table(
+                            &mut run,
+                            live_client
+                                .as_mut()
+                                .expect("live client must exist when executing in live mode"),
+                            table_plan,
+                        ),
+                    };
+
+                    match execution {
+                        Ok(applied_operation_count) => {
+                            executed_tables.push(table_name.clone());
+                            applied_tables += 1;
+                            applied_operations += applied_operation_count;
+                        }
+                        Err(error) => {
+                            mark_cdc_failure(&mut run, table_name, &cdc_chunk_key(table_name), &error.to_string())?;
+                            self.repository.save(&run)?;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.repository.save(&run)?;
+
+        Ok(CdcRunReport {
+            repository_path: self.repository.path().to_path_buf(),
+            execution_mode: self.execution_mode,
+            execution_log_path: self.execution_log_path(),
+            replay_tables: apply_plan.table_plans.len(),
+            replay_operations: apply_plan.replay.planned_operations,
+            applied_tables,
+            applied_operations,
+            blocked_deletes: apply_plan.replay.blocked_deletes,
+            unmanaged_events: apply_plan.replay.unmanaged_events,
+            executed_tables,
+            blocked_tables: blocked_tables.into_iter().collect(),
             snapshot: run.snapshot(),
         })
     }
@@ -474,6 +601,193 @@ impl MigrationEngine {
         Ok(())
     }
 
+    fn execute_record_cdc_table(
+        &self,
+        run: &mut JobRun,
+        table_plan: &TableApplyPlan,
+    ) -> Result<usize, EngineError> {
+        let chunk_key = cdc_chunk_key(&table_plan.table);
+        self.record_cdc_table_setup(table_plan)?;
+        run.transition_table(&table_plan.table, Status::Running, None)?;
+        self.repository.save(run)?;
+        run.transition_chunk(&table_plan.table, &chunk_key, Status::Running, None)?;
+        self.repository.save(run)?;
+
+        if let Some(insert_sql) = build_staging_insert_sql(table_plan)? {
+            self.record_execution(TablePhase::Staging, &table_plan.table, Some(&chunk_key), "postgres", &insert_sql)?;
+            run.transition_chunk(&table_plan.table, &chunk_key, Status::StagingLoaded, None)?;
+            self.repository.save(run)?;
+            if let Some(sql) = &table_plan.mapping_upsert_sql {
+                self.record_execution(TablePhase::Mapping, &table_plan.table, Some(&chunk_key), "postgres", sql)?;
+                run.transition_chunk(&table_plan.table, &chunk_key, Status::MappingGenerated, None)?;
+                self.repository.save(run)?;
+            }
+            self.record_execution(
+                TablePhase::TargetLoad,
+                &table_plan.table,
+                Some(&chunk_key),
+                "postgres",
+                &table_plan.upsert_sql,
+            )?;
+        } else {
+            run.transition_chunk(&table_plan.table, &chunk_key, Status::StagingLoaded, None)?;
+            self.repository.save(run)?;
+        }
+
+        for delete_sql in build_delete_sqls(table_plan)? {
+            self.record_execution(
+                TablePhase::TargetLoad,
+                &table_plan.table,
+                Some(&chunk_key),
+                "postgres",
+                &delete_sql,
+            )?;
+        }
+        run.transition_chunk(&table_plan.table, &chunk_key, Status::TargetLoaded, None)?;
+        self.repository.save(run)?;
+
+        self.record_cdc_validation(table_plan, &chunk_key)?;
+        run.transition_chunk(&table_plan.table, &chunk_key, Status::Validated, None)?;
+        self.repository.save(run)?;
+        run.transition_chunk(&table_plan.table, &chunk_key, Status::Done, None)?;
+        self.repository.save(run)?;
+
+        run.transition_table(&table_plan.table, Status::StagingLoaded, None)?;
+        self.repository.save(run)?;
+        if !table_plan.upsert_operations.is_empty() && table_plan.mapping_upsert_sql.is_some() {
+            run.transition_table(&table_plan.table, Status::MappingGenerated, None)?;
+            self.repository.save(run)?;
+        }
+        run.transition_table(&table_plan.table, Status::TargetLoaded, None)?;
+        self.repository.save(run)?;
+        run.transition_table(&table_plan.table, Status::Validated, None)?;
+        self.repository.save(run)?;
+        run.transition_table(&table_plan.table, Status::Done, None)?;
+        self.repository.save(run)?;
+
+        Ok(table_plan.operations.len())
+    }
+
+    fn execute_live_cdc_table(
+        &self,
+        run: &mut JobRun,
+        client: &mut Client,
+        table_plan: &TableApplyPlan,
+    ) -> Result<usize, EngineError> {
+        let chunk_key = cdc_chunk_key(&table_plan.table);
+        self.record_cdc_table_setup(table_plan)?;
+        ensure_cdc_relation_schema(client, &table_plan.table, &table_plan.staging_table)?;
+        if let Some(mapping_table) = &table_plan.mapping_table {
+            ensure_cdc_relation_schema(client, &table_plan.table, mapping_table)?;
+        }
+        client
+            .batch_execute(&table_plan.ensure_staging_sql)
+            .map_err(|source| EngineError::Postgres {
+                table: table_plan.table.clone(),
+                source,
+            })?;
+        if let Some(sql) = &table_plan.ensure_mapping_sql {
+            client.batch_execute(sql).map_err(|source| EngineError::Postgres {
+                table: table_plan.table.clone(),
+                source,
+            })?;
+        }
+
+        run.transition_table(&table_plan.table, Status::Running, None)?;
+        self.repository.save(run)?;
+        run.transition_chunk(&table_plan.table, &chunk_key, Status::Running, None)?;
+        self.repository.save(run)?;
+
+        client
+            .batch_execute(&table_plan.truncate_staging_sql)
+            .map_err(|source| EngineError::Postgres {
+                table: table_plan.table.clone(),
+                source,
+            })?;
+
+        if let Some(insert_sql) = build_staging_insert_sql(table_plan)? {
+            self.record_execution(TablePhase::Staging, &table_plan.table, Some(&chunk_key), "postgres", &insert_sql)?;
+            client.batch_execute(&insert_sql).map_err(|source| EngineError::Postgres {
+                table: table_plan.table.clone(),
+                source,
+            })?;
+            run.transition_chunk(&table_plan.table, &chunk_key, Status::StagingLoaded, None)?;
+            self.repository.save(run)?;
+            if let Some(sql) = &table_plan.mapping_upsert_sql {
+                self.record_execution(TablePhase::Mapping, &table_plan.table, Some(&chunk_key), "postgres", sql)?;
+                client.batch_execute(sql).map_err(|source| EngineError::Postgres {
+                    table: table_plan.table.clone(),
+                    source,
+                })?;
+                run.transition_chunk(&table_plan.table, &chunk_key, Status::MappingGenerated, None)?;
+                self.repository.save(run)?;
+            }
+            self.record_execution(
+                TablePhase::TargetLoad,
+                &table_plan.table,
+                Some(&chunk_key),
+                "postgres",
+                &table_plan.upsert_sql,
+            )?;
+            client.batch_execute(&table_plan.upsert_sql).map_err(|source| EngineError::Postgres {
+                table: table_plan.table.clone(),
+                source,
+            })?;
+            client
+                .batch_execute(&table_plan.truncate_staging_sql)
+                .map_err(|source| EngineError::Postgres {
+                    table: table_plan.table.clone(),
+                    source,
+                })?;
+        } else {
+            run.transition_chunk(&table_plan.table, &chunk_key, Status::StagingLoaded, None)?;
+            self.repository.save(run)?;
+        }
+
+        for delete_sql in build_delete_sqls(table_plan)? {
+            self.record_execution(
+                TablePhase::TargetLoad,
+                &table_plan.table,
+                Some(&chunk_key),
+                "postgres",
+                &delete_sql,
+            )?;
+            client.batch_execute(&delete_sql).map_err(|source| EngineError::Postgres {
+                table: table_plan.table.clone(),
+                source,
+            })?;
+        }
+
+        run.transition_chunk(&table_plan.table, &chunk_key, Status::TargetLoaded, None)?;
+        self.repository.save(run)?;
+        self.record_cdc_validation(table_plan, &chunk_key)?;
+        client
+            .batch_execute(&format!("ANALYZE {}", table_plan.target_table))
+            .map_err(|source| EngineError::Postgres {
+                table: table_plan.table.clone(),
+                source,
+            })?;
+        run.transition_chunk(&table_plan.table, &chunk_key, Status::Validated, None)?;
+        self.repository.save(run)?;
+        run.transition_chunk(&table_plan.table, &chunk_key, Status::Done, None)?;
+        self.repository.save(run)?;
+
+        run.transition_table(&table_plan.table, Status::StagingLoaded, None)?;
+        self.repository.save(run)?;
+        if !table_plan.upsert_operations.is_empty() && table_plan.mapping_upsert_sql.is_some() {
+            run.transition_table(&table_plan.table, Status::MappingGenerated, None)?;
+            self.repository.save(run)?;
+        }
+        run.transition_table(&table_plan.table, Status::TargetLoaded, None)?;
+        self.repository.save(run)?;
+        run.transition_table(&table_plan.table, Status::Validated, None)?;
+        self.repository.save(run)?;
+        run.transition_table(&table_plan.table, Status::Done, None)?;
+        self.repository.save(run)?;
+
+        Ok(table_plan.operations.len())
+    }
+
     fn record_table_setup(&self, table_plan: &TableExecutionPlan) -> Result<(), EngineError> {
         for operation in &table_plan.target.operations {
             match operation {
@@ -497,6 +811,32 @@ impl MigrationEngine {
             }
         }
         Ok(())
+    }
+
+    fn record_cdc_table_setup(&self, table_plan: &TableApplyPlan) -> Result<(), EngineError> {
+        if let Some(sql) = cdc_schema_sql(&table_plan.staging_table)? {
+            self.record_execution(TablePhase::Prepare, &table_plan.table, None, "postgres", &sql)?;
+        }
+        self.record_execution(TablePhase::Prepare, &table_plan.table, None, "postgres", &table_plan.ensure_staging_sql)?;
+        if let Some(mapping_table) = &table_plan.mapping_table {
+            if let Some(sql) = cdc_schema_sql(mapping_table)? {
+                self.record_execution(TablePhase::Prepare, &table_plan.table, None, "postgres", &sql)?;
+            }
+        }
+        if let Some(sql) = &table_plan.ensure_mapping_sql {
+            self.record_execution(TablePhase::Prepare, &table_plan.table, None, "postgres", sql)?;
+        }
+        Ok(())
+    }
+
+    fn record_cdc_validation(&self, table_plan: &TableApplyPlan, chunk_key: &str) -> Result<(), EngineError> {
+        self.record_execution(
+            TablePhase::Validate,
+            &table_plan.table,
+            Some(chunk_key),
+            "postgres",
+            &format!("ANALYZE {}", table_plan.target_table),
+        )
     }
 
     fn record_chunk_source_read(
@@ -958,6 +1298,46 @@ fn build_table_node_lookup(plan: &ExecutionPlan) -> BTreeMap<String, String> {
     nodes
 }
 
+fn build_cdc_job_seeds(
+    config: &MigrationConfig,
+    plan: &ExecutionPlan,
+    apply_plan: &migrator_cdc::ApplyPlan,
+) -> Vec<TableJobSeed> {
+    let replayed_tables = apply_plan
+        .table_plans
+        .iter()
+        .map(|table_plan| table_plan.table.clone())
+        .collect::<BTreeSet<_>>();
+    let node_labels = build_table_node_lookup(plan);
+
+    apply_plan
+        .table_plans
+        .iter()
+        .map(|table_plan| {
+            let table = config
+                .tables
+                .get(&table_plan.table)
+                .expect("cdc apply table must exist in config");
+            let node = node_labels
+                .get(&table_plan.table)
+                .cloned()
+                .unwrap_or_else(|| table_plan.table.clone());
+            TableJobSeed {
+                table: table_plan.table.clone(),
+                node: node.clone(),
+                resource_class: table.resource_class.clone(),
+                dependencies: table
+                    .depends_on
+                    .iter()
+                    .filter(|dependency| replayed_tables.contains(*dependency) && node_labels.get(*dependency) != Some(&node))
+                    .cloned()
+                    .collect(),
+                chunk_keys: vec![cdc_chunk_key(&table_plan.table)],
+            }
+        })
+        .collect()
+}
+
 fn reconcile_run(run: &mut JobRun, table_plans: &BTreeMap<String, TableExecutionPlan>) {
     for (table_name, table_plan) in table_plans {
         run.tables.entry(table_name.clone()).or_insert_with(|| {
@@ -985,6 +1365,84 @@ fn reconcile_run(run: &mut JobRun, table_plans: &BTreeMap<String, TableExecution
     }
 
     run.refresh_waiting_tables();
+}
+
+fn reconcile_cdc_run(run: &mut JobRun, seeds: &[TableJobSeed]) {
+    for seed in seeds {
+        run.tables
+            .entry(seed.table.clone())
+            .or_insert_with(|| TableJob::from_seed(seed.clone()));
+    }
+
+    for seed in seeds {
+        if let Some(job) = run.tables.get_mut(&seed.table) {
+            job.node = seed.node.clone();
+            job.resource_class = seed.resource_class.clone();
+            job.dependencies = seed.dependencies.clone();
+            for chunk_key in &seed.chunk_keys {
+                job.chunks
+                    .entry(chunk_key.clone())
+                    .or_insert_with(|| migrator_jobs::ChunkJob::new(chunk_key.clone()));
+            }
+        }
+    }
+
+    run.refresh_waiting_tables();
+}
+
+fn prepare_cdc_run(run: &mut JobRun, seeds: &[TableJobSeed]) {
+    if seeds.iter().all(|seed| {
+        run.tables
+            .get(&seed.table)
+            .is_some_and(|job| matches!(job.status, Status::Done | Status::Skipped))
+    }) {
+        for seed in seeds {
+            run.tables.insert(seed.table.clone(), TableJob::from_seed(seed.clone()));
+        }
+        run.refresh_waiting_tables();
+        return;
+    }
+
+    for seed in seeds {
+        if let Some(job) = run.tables.get(&seed.table) {
+            let should_reset = matches!(job.status, Status::Running | Status::StagingLoaded | Status::MappingGenerated | Status::TargetLoaded | Status::Validated | Status::FailedRetryable | Status::FailedFatal);
+            if should_reset {
+                run.tables.insert(seed.table.clone(), TableJob::from_seed(seed.clone()));
+            }
+        }
+    }
+
+    run.refresh_waiting_tables();
+}
+
+fn cdc_chunk_key(table_name: &str) -> String {
+    format!("{table_name}:cdc:apply")
+}
+
+fn mark_cdc_failure(run: &mut JobRun, table: &str, chunk_key: &str, error: &str) -> Result<(), EngineError> {
+    run.transition_chunk(table, chunk_key, Status::FailedRetryable, Some(error))?;
+    run.transition_table(table, Status::FailedRetryable, Some(error))?;
+    Ok(())
+}
+
+fn cdc_schema_sql(relation: &str) -> Result<Option<String>, EngineError> {
+    let Some((schema, _)) = relation.split_once('.') else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "CREATE SCHEMA IF NOT EXISTS {}",
+        quote_postgres_identifier(schema)?
+    )))
+}
+
+fn ensure_cdc_relation_schema(client: &mut Client, table: &str, relation: &str) -> Result<(), EngineError> {
+    if let Some(sql) = cdc_schema_sql(relation)? {
+        client.batch_execute(&sql).map_err(|source| EngineError::Postgres {
+            table: table.to_string(),
+            source,
+        })?;
+    }
+    Ok(())
 }
 
 fn project_name(config: &MigrationConfig) -> &str {
@@ -1436,6 +1894,8 @@ pub enum EngineError {
     #[error(transparent)]
     Jobs(#[from] JobsError),
     #[error(transparent)]
+    Cdc(#[from] migrator_cdc::CdcError),
+    #[error(transparent)]
     Source(#[from] SourcePlanError),
     #[error(transparent)]
     Target(#[from] TargetPlanError),
@@ -1448,9 +1908,11 @@ pub enum EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use migrator_cdc::{build_apply_plan, EventEnvelope, EventKind};
     use migrator_config::load_config_str;
     use migrator_jobs::{JobsRepository, Status};
     use migrator_planner::build_plan;
+    use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -1513,6 +1975,59 @@ mod tests {
         let report = engine.resume(&config, &plan)?;
 
         assert!(report.executed_tables.contains(&"users".to_string()));
+        assert_eq!(report.snapshot.done_tables, 2);
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cdc_apply_records_checkpointed_replay_tables() -> Result<(), Box<dyn std::error::Error>> {
+        let root = unique_temp_dir("migrator-engine-cdc")?;
+        let config = load_config_str(&fixture_cdc_config())?;
+        let plan = build_plan(&config);
+        let engine = MigrationEngine::new(root.join("jobs.yaml"));
+        let events = fixture_cdc_events();
+
+        let report = engine.cdc_apply(&config, &plan, &events)?;
+        let execution_log = std::fs::read_to_string(&report.execution_log_path)?;
+
+        assert_eq!(report.executed_tables, vec!["users_apply".to_string(), "transactions_apply".to_string()]);
+        assert_eq!(report.applied_tables, 2);
+        assert_eq!(report.applied_operations, 2);
+        assert_eq!(report.snapshot.done_tables, 2);
+        assert!(execution_log.contains("phase=prepare table=users_apply"));
+        assert!(execution_log.contains("phase=target_load table=transactions_apply"));
+        assert!(execution_log.contains("JOIN \"migration\".\"map_users\""));
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cdc_apply_requeues_retryable_tables_without_replaying_completed_dependencies(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = unique_temp_dir("migrator-engine-cdc-resume")?;
+        let config = load_config_str(&fixture_cdc_config())?;
+        let plan = build_plan(&config);
+        let repository_path = root.join("jobs.yaml");
+        let engine = MigrationEngine::new(&repository_path);
+        let events = fixture_cdc_events();
+        let apply_plan = build_apply_plan(&config, &events)?;
+        let seeds = build_cdc_job_seeds(&config, &plan, &apply_plan);
+        let repository = FileJobsRepository::new(&repository_path);
+        let mut run = repository.load_or_initialize(project_name(&config), seeds.clone())?;
+
+        reconcile_cdc_run(&mut run, &seeds);
+        prepare_cdc_run(&mut run, &seeds);
+        mark_cdc_table_done(&mut run, "users_apply")?;
+        run.refresh_waiting_tables();
+        mark_cdc_table_failed_retryable(&mut run, "transactions_apply", "network")?;
+        repository.save(&run)?;
+
+        let report = engine.cdc_apply(&config, &plan, &events)?;
+
+        assert_eq!(report.executed_tables, vec!["transactions_apply".to_string()]);
         assert_eq!(report.snapshot.done_tables, 2);
 
         std::fs::remove_dir_all(root)?;
@@ -1597,6 +2112,109 @@ tables:
     columns: [{ source: id_transaction, target: id_transaction, kind: direct }]
 "#
             .to_string()
+    }
+
+    fn fixture_cdc_config() -> String {
+        r#"
+project: { name: demo_cdc }
+runtime: { max_parallel_tables: 2 }
+mysql: { dsn_env: MYSQL_DSN }
+postgres: { dsn_env: POSTGRES_DSN }
+resource_classes:
+  small: { max_parallel_tables: 2, max_parallel_chunks: 1 }
+tables:
+  users_apply:
+    source_table: users
+    target_table: users
+    mysql_source: default
+    mode: cdc_apply
+    resource_class: small
+    primary_key: { source: id_user, target: id }
+    mapping: { table: migration.map_users, old_column: old_id_user, new_column: new_user_id }
+    columns:
+      - { source: id_user, target: id, kind: primary_key_mapping }
+      - { source: name, target: name, kind: direct }
+  transactions_apply:
+    source_table: transactions
+    target_table: transactions
+    mysql_source: default
+    mode: cdc_apply
+    resource_class: small
+    depends_on: [users_apply]
+    primary_key: { source: id_transaction, target: id }
+    mapping: { table: migration.map_transactions, old_column: old_id_transaction, new_column: new_transaction_id }
+    foreign_keys:
+      - { source_column: id_user, target_column: user_id, mapping_table: migration.map_users, mapping_old_column: old_id_user, mapping_new_column: new_user_id, nullable: false }
+    columns:
+      - { source: id_transaction, target: id, kind: primary_key_mapping }
+      - { source: amount, target: amount, kind: direct, target_type: INTEGER }
+"#
+        .to_string()
+    }
+
+    fn fixture_cdc_events() -> Vec<EventEnvelope> {
+        vec![
+            EventEnvelope {
+                table: "users".to_string(),
+                kind: EventKind::Insert,
+                source_key: "1".to_string(),
+                payload: json!({"id_user": 1, "name": "Alice"}),
+                ordering_key: Some("1".to_string()),
+                source_timestamp: None,
+                source_id: None,
+                mapping_aware: true,
+            },
+            EventEnvelope {
+                table: "users".to_string(),
+                kind: EventKind::Update,
+                source_key: "1".to_string(),
+                payload: json!({"id_user": 1, "name": "Alicia"}),
+                ordering_key: Some("2".to_string()),
+                source_timestamp: None,
+                source_id: None,
+                mapping_aware: true,
+            },
+            EventEnvelope {
+                table: "transactions".to_string(),
+                kind: EventKind::Insert,
+                source_key: "900".to_string(),
+                payload: json!({"id_transaction": 900, "id_user": 1, "amount": 50}),
+                ordering_key: Some("3".to_string()),
+                source_timestamp: None,
+                source_id: None,
+                mapping_aware: true,
+            },
+        ]
+    }
+
+    fn mark_cdc_table_done(run: &mut JobRun, table: &str) -> Result<(), JobsError> {
+        let chunk_key = cdc_chunk_key(table);
+        run.transition_table(table, Status::Running, None)?;
+        run.transition_chunk(table, &chunk_key, Status::Running, None)?;
+        run.transition_chunk(table, &chunk_key, Status::StagingLoaded, None)?;
+        run.transition_chunk(table, &chunk_key, Status::MappingGenerated, None)?;
+        run.transition_chunk(table, &chunk_key, Status::TargetLoaded, None)?;
+        run.transition_chunk(table, &chunk_key, Status::Validated, None)?;
+        run.transition_chunk(table, &chunk_key, Status::Done, None)?;
+        run.transition_table(table, Status::StagingLoaded, None)?;
+        run.transition_table(table, Status::MappingGenerated, None)?;
+        run.transition_table(table, Status::TargetLoaded, None)?;
+        run.transition_table(table, Status::Validated, None)?;
+        run.transition_table(table, Status::Done, None)?;
+        Ok(())
+    }
+
+    fn mark_cdc_table_failed_retryable(
+        run: &mut JobRun,
+        table: &str,
+        detail: &str,
+    ) -> Result<(), JobsError> {
+        let chunk_key = cdc_chunk_key(table);
+        run.transition_table(table, Status::Running, None)?;
+        run.transition_chunk(table, &chunk_key, Status::Running, None)?;
+        run.transition_chunk(table, &chunk_key, Status::FailedRetryable, Some(detail))?;
+        run.transition_table(table, Status::FailedRetryable, Some(detail))?;
+        Ok(())
     }
 
     fn unique_temp_dir(prefix: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
