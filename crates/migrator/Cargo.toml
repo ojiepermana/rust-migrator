@@ -1,0 +1,15 @@
+[package]
+name = "migrator-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+migrator-config = { path = "../config" }
+migrator-jobs = { path = "../jobs" }
+migrator-mysql-source = { path = "../mysql_source" }
+migrator-planner = { path = "../planner" }
+migrator-postgres-target = { path = "../postgres_target" }
+migrator-sqlbuilder = { path = "../sqlbuilder" }
+mysql.workspace = true
+postgres.workspace = true
+thiserror.workspace = true

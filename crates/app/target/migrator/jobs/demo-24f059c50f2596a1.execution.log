@@ -1,0 +1,5 @@
+mode=record phase=prepare table=users chunk=- system=postgres sql=CREATE TABLE IF NOT EXISTS "staging"."users" ("id" TEXT)
+mode=record phase=staging table=users chunk=users:default:full_table:table=users system=mysql sql=SELECT src.`id` FROM `users` AS src ORDER BY src.`id`
+mode=record phase=staging table=users chunk=users:default:full_table:table=users system=postgres sql=COPY "staging"."users" ("id") FROM STDIN WITH (FORMAT text)
+mode=record phase=target_load table=users chunk=users:default:full_table:table=users system=postgres sql=INSERT INTO "public"."users" ("id") SELECT staging."id" AS "id" FROM "staging"."users" AS staging
+mode=record phase=validate table=users chunk=users:default:full_table:table=users system=postgres sql=ANALYZE public.users

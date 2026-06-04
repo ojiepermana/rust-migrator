@@ -1,0 +1,587 @@
+use thiserror::Error;
+
+pub const UUIDV7_SQL: &str = "uuidv7()";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceReadSpec {
+    pub source_table: String,
+    pub projection: Vec<String>,
+    pub source_filter: Option<String>,
+    pub predicate: SourceReadPredicate,
+    pub order_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceReadPredicate {
+    FullTable,
+    Range {
+        column: String,
+        lower_bound_param: String,
+        upper_bound_param: String,
+    },
+    ParentRange {
+        parent_table: String,
+        parent_date_column: String,
+        parent_join_column: String,
+        parent_key_column: String,
+        lower_bound_param: String,
+        upper_bound_param: String,
+    },
+    HashBucket {
+        column: String,
+        buckets: u64,
+        bucket_param: String,
+    },
+    RawSql {
+        sql: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingColumnSpec {
+    pub name: String,
+    pub sql_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingTableSpec {
+    pub table: String,
+    pub columns: Vec<StagingColumnSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappingTableSpec {
+    pub table: String,
+    pub old_id_column: String,
+    pub new_id_column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappingUpsertSpec {
+    pub staging_table: String,
+    pub mapping_table: String,
+    pub source_column: String,
+    pub old_id_column: String,
+    pub new_id_column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyIntoStagingSpec {
+    pub table: String,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadIntoTargetSpec {
+    pub staging_table: String,
+    pub target_table: String,
+    pub columns: Vec<LoadColumnSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadColumnSpec {
+    pub target_column: String,
+    pub expression: LoadValueExpression,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadValueExpression {
+    StagingColumn {
+        source_column: String,
+    },
+    PrimaryKeyMapping {
+        mapping_table: String,
+        source_column: String,
+        mapping_old_column: String,
+        mapping_new_column: String,
+    },
+    ForeignKeyMapping {
+        mapping_table: String,
+        source_column: String,
+        mapping_old_column: String,
+        mapping_new_column: String,
+        nullable: bool,
+    },
+    RawExpression {
+        sql: String,
+        source_column: Option<String>,
+    },
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SqlBuilderError {
+    #[error("unsafe identifier `{value}`")]
+    UnsafeIdentifier { value: String },
+    #[error("{context} requires at least one column")]
+    MissingColumns { context: &'static str },
+    #[error("expression `{sql}` references {{source}} but source_column is missing")]
+    MissingExpressionSource { sql: String },
+}
+
+pub fn is_safe_identifier(input: &str) -> bool {
+    let mut chars = input.chars();
+    match chars.next() {
+        Some(first) if first == '_' || first.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+
+    chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+pub fn quote_mysql_identifier(input: &str) -> Result<String, SqlBuilderError> {
+    quote_identifier_parts(input, '`')
+}
+
+pub fn quote_postgres_identifier(input: &str) -> Result<String, SqlBuilderError> {
+    quote_identifier_parts(input, '"')
+}
+
+pub fn build_source_read_sql(spec: &SourceReadSpec) -> Result<String, SqlBuilderError> {
+    if spec.projection.is_empty() {
+        return Err(SqlBuilderError::MissingColumns {
+            context: "source read",
+        });
+    }
+
+    let projection = spec
+        .projection
+        .iter()
+        .map(|column| alias_mysql_column("src", column))
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    let source_table = quote_mysql_identifier(&spec.source_table)?;
+    let mut sql = format!("SELECT {projection} FROM {source_table} AS src");
+    let mut predicates = Vec::new();
+
+    match &spec.predicate {
+        SourceReadPredicate::FullTable => {}
+        SourceReadPredicate::Range {
+            column,
+            lower_bound_param,
+            upper_bound_param,
+        } => {
+            let column = alias_mysql_column("src", column)?;
+            predicates.push(format!("{column} >= :{lower_bound_param}"));
+            predicates.push(format!("{column} < :{upper_bound_param}"));
+        }
+        SourceReadPredicate::ParentRange {
+            parent_table,
+            parent_date_column,
+            parent_join_column,
+            parent_key_column,
+            lower_bound_param,
+            upper_bound_param,
+        } => {
+            let parent_table = quote_mysql_identifier(parent_table)?;
+            let child_join = alias_mysql_column("src", parent_join_column)?;
+            let parent_join = alias_mysql_column("parent", parent_key_column)?;
+            let parent_date = alias_mysql_column("parent", parent_date_column)?;
+            sql.push_str(&format!(" JOIN {parent_table} AS parent ON {child_join} = {parent_join}"));
+            predicates.push(format!("{parent_date} >= :{lower_bound_param}"));
+            predicates.push(format!("{parent_date} < :{upper_bound_param}"));
+        }
+        SourceReadPredicate::HashBucket {
+            column,
+            buckets,
+            bucket_param,
+        } => {
+            let column = alias_mysql_column("src", column)?;
+            predicates.push(format!(
+                "MOD(CRC32(CAST(COALESCE({column}, '') AS CHAR)), {buckets}) = :{bucket_param}"
+            ));
+        }
+        SourceReadPredicate::RawSql { sql: predicate_sql } => {
+            predicates.push(format!("({predicate_sql})"));
+        }
+    }
+
+    if let Some(source_filter) = &spec.source_filter {
+        predicates.push(format!("({source_filter})"));
+    }
+    if !predicates.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&predicates.join(" AND "));
+    }
+    if !spec.order_by.is_empty() {
+        let order_by = spec
+            .order_by
+            .iter()
+            .map(|column| alias_mysql_column("src", column))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ");
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&order_by);
+    }
+
+    Ok(sql)
+}
+
+pub fn build_create_staging_table_sql(spec: &StagingTableSpec) -> Result<String, SqlBuilderError> {
+    if spec.columns.is_empty() {
+        return Err(SqlBuilderError::MissingColumns {
+            context: "staging table",
+        });
+    }
+
+    let table = quote_postgres_identifier(&spec.table)?;
+    let columns = spec
+        .columns
+        .iter()
+        .map(|column| {
+            Ok(format!(
+                "{} {}",
+                quote_postgres_identifier(&column.name)?,
+                normalize_sql_type(&column.sql_type)
+            ))
+        })
+        .collect::<Result<Vec<_>, SqlBuilderError>>()?
+        .join(", ");
+
+    Ok(format!("CREATE TABLE IF NOT EXISTS {table} ({columns})"))
+}
+
+pub fn build_create_mapping_table_sql(spec: &MappingTableSpec) -> Result<String, SqlBuilderError> {
+    let table = quote_postgres_identifier(&spec.table)?;
+    let old_id_column = quote_postgres_identifier(&spec.old_id_column)?;
+    let new_id_column = quote_postgres_identifier(&spec.new_id_column)?;
+
+    Ok(format!(
+        "CREATE TABLE IF NOT EXISTS {table} ({old_id_column} TEXT PRIMARY KEY, {new_id_column} UUID NOT NULL UNIQUE)"
+    ))
+}
+
+pub fn build_mapping_upsert_sql(spec: &MappingUpsertSpec) -> Result<String, SqlBuilderError> {
+    let mapping_table = quote_postgres_identifier(&spec.mapping_table)?;
+    let staging_table = quote_postgres_identifier(&spec.staging_table)?;
+    let source_column = alias_postgres_column("staging", &spec.source_column)?;
+    let old_id_column = quote_postgres_identifier(&spec.old_id_column)?;
+    let new_id_column = quote_postgres_identifier(&spec.new_id_column)?;
+    let existing_old_id = alias_postgres_column("existing", &spec.old_id_column)?;
+
+    Ok(format!(
+        "INSERT INTO {mapping_table} ({old_id_column}, {new_id_column}) SELECT DISTINCT {source_column}, {UUIDV7_SQL} FROM {staging_table} AS staging LEFT JOIN {mapping_table} AS existing ON {existing_old_id} = {source_column} WHERE {source_column} IS NOT NULL AND {existing_old_id} IS NULL"
+    ))
+}
+
+pub fn build_copy_into_staging_sql(spec: &CopyIntoStagingSpec) -> Result<String, SqlBuilderError> {
+    if spec.columns.is_empty() {
+        return Err(SqlBuilderError::MissingColumns {
+            context: "copy into staging",
+        });
+    }
+
+    let table = quote_postgres_identifier(&spec.table)?;
+    let columns = spec
+        .columns
+        .iter()
+        .map(|column| quote_postgres_identifier(column))
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+
+    Ok(format!(
+        "COPY {table} ({columns}) FROM STDIN WITH (FORMAT text)"
+    ))
+}
+
+pub fn build_load_into_target_sql(spec: &LoadIntoTargetSpec) -> Result<String, SqlBuilderError> {
+    if spec.columns.is_empty() {
+        return Err(SqlBuilderError::MissingColumns {
+            context: "target load",
+        });
+    }
+
+    let target_table = quote_postgres_identifier(&spec.target_table)?;
+    let staging_table = quote_postgres_identifier(&spec.staging_table)?;
+    let mut join_clauses = Vec::new();
+    let mut select_expressions = Vec::new();
+
+    for (index, column) in spec.columns.iter().enumerate() {
+        let select_expression = match &column.expression {
+            LoadValueExpression::StagingColumn { source_column } => {
+                alias_postgres_column("staging", source_column)?
+            }
+            LoadValueExpression::PrimaryKeyMapping {
+                mapping_table,
+                source_column,
+                mapping_old_column,
+                mapping_new_column,
+            } => {
+                let alias = format!("pk_map_{index}");
+                join_clauses.push(build_mapping_join(
+                    &alias,
+                    mapping_table,
+                    source_column,
+                    mapping_old_column,
+                )?);
+                alias_postgres_column(&alias, mapping_new_column)?
+            }
+            LoadValueExpression::ForeignKeyMapping {
+                mapping_table,
+                source_column,
+                mapping_old_column,
+                mapping_new_column,
+                nullable: _,
+            } => {
+                let alias = format!("fk_map_{index}");
+                join_clauses.push(build_mapping_join(
+                    &alias,
+                    mapping_table,
+                    source_column,
+                    mapping_old_column,
+                )?);
+                alias_postgres_column(&alias, mapping_new_column)?
+            }
+            LoadValueExpression::RawExpression { sql, source_column } => {
+                render_raw_expression(sql, source_column.as_deref())?
+            }
+        };
+        select_expressions.push(format!(
+            "{} AS {}",
+            select_expression,
+            quote_postgres_identifier(&column.target_column)?
+        ));
+    }
+
+    let target_columns = spec
+        .columns
+        .iter()
+        .map(|column| quote_postgres_identifier(&column.target_column))
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    let select_list = select_expressions.join(", ");
+    let mut sql = format!(
+        "INSERT INTO {target_table} ({target_columns}) SELECT {select_list} FROM {staging_table} AS staging"
+    );
+    if !join_clauses.is_empty() {
+        sql.push(' ');
+        sql.push_str(&join_clauses.join(" "));
+    }
+
+    Ok(sql)
+}
+
+fn quote_identifier_parts(input: &str, quote_char: char) -> Result<String, SqlBuilderError> {
+    input
+        .split('.')
+        .map(|part| {
+            if is_safe_identifier(part) {
+                Ok(format!("{quote_char}{part}{quote_char}"))
+            } else {
+                Err(SqlBuilderError::UnsafeIdentifier {
+                    value: input.to_string(),
+                })
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|parts| parts.join("."))
+}
+
+fn alias_mysql_column(alias: &str, column: &str) -> Result<String, SqlBuilderError> {
+    Ok(format!("{alias}.{}", quote_mysql_identifier(column)?))
+}
+
+fn alias_postgres_column(alias: &str, column: &str) -> Result<String, SqlBuilderError> {
+    Ok(format!("{alias}.{}", quote_postgres_identifier(column)?))
+}
+
+fn build_mapping_join(
+    alias: &str,
+    mapping_table: &str,
+    source_column: &str,
+    mapping_old_column: &str,
+) -> Result<String, SqlBuilderError> {
+    let mapping_table = quote_postgres_identifier(mapping_table)?;
+    let mapping_old_column = alias_postgres_column(alias, mapping_old_column)?;
+    let source_column = alias_postgres_column("staging", source_column)?;
+    Ok(format!(
+        "LEFT JOIN {mapping_table} AS {alias} ON {mapping_old_column} = {source_column}"
+    ))
+}
+
+fn render_raw_expression(
+    sql: &str,
+    source_column: Option<&str>,
+) -> Result<String, SqlBuilderError> {
+    if sql.contains("{source}") {
+        let source_column = source_column.ok_or_else(|| SqlBuilderError::MissingExpressionSource {
+            sql: sql.to_string(),
+        })?;
+        return Ok(sql.replace("{source}", &alias_postgres_column("staging", source_column)?));
+    }
+
+    Ok(sql.to_string())
+}
+
+fn normalize_sql_type(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        "TEXT".to_string()
+    } else {
+        trimmed.to_ascii_uppercase()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_identifiers_per_dialect() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(quote_mysql_identifier("users")?, "`users`");
+        assert_eq!(quote_postgres_identifier("staging.users")?, "\"staging\".\"users\"");
+        assert!(quote_postgres_identifier("users;drop").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn builds_mysql_source_read_sql() -> Result<(), Box<dyn std::error::Error>> {
+        let sql = build_source_read_sql(&SourceReadSpec {
+            source_table: "users".to_string(),
+            projection: vec!["id_user".to_string(), "email".to_string()],
+            source_filter: Some("is_deleted = 0".to_string()),
+            predicate: SourceReadPredicate::Range {
+                column: "id_user".to_string(),
+                lower_bound_param: "chunk_start".to_string(),
+                upper_bound_param: "chunk_end".to_string(),
+            },
+            order_by: vec!["id_user".to_string()],
+        })?;
+
+        assert_eq!(sql, "SELECT src.`id_user`, src.`email` FROM `users` AS src WHERE src.`id_user` >= :chunk_start AND src.`id_user` < :chunk_end AND (is_deleted = 0) ORDER BY src.`id_user`");
+        Ok(())
+    }
+
+    #[test]
+    fn builds_parent_range_source_sql() -> Result<(), Box<dyn std::error::Error>> {
+        let sql = build_source_read_sql(&SourceReadSpec {
+            source_table: "transaction_items".to_string(),
+            projection: vec!["id_item".to_string(), "transaction_id".to_string()],
+            source_filter: None,
+            predicate: SourceReadPredicate::ParentRange {
+                parent_table: "transactions".to_string(),
+                parent_date_column: "created_at".to_string(),
+                parent_join_column: "transaction_id".to_string(),
+                parent_key_column: "id_transaction".to_string(),
+                lower_bound_param: "chunk_start".to_string(),
+                upper_bound_param: "chunk_end".to_string(),
+            },
+            order_by: vec!["transaction_id".to_string(), "id_item".to_string()],
+        })?;
+
+        assert!(sql.contains("JOIN `transactions` AS parent ON src.`transaction_id` = parent.`id_transaction`"));
+        assert!(sql.contains("parent.`created_at` >= :chunk_start"));
+        assert!(sql.contains("ORDER BY src.`transaction_id`, src.`id_item`"));
+        Ok(())
+    }
+
+    #[test]
+    fn builds_staging_mapping_and_copy_sql() -> Result<(), Box<dyn std::error::Error>> {
+        let staging = build_create_staging_table_sql(&StagingTableSpec {
+            table: "staging.users".to_string(),
+            columns: vec![
+                StagingColumnSpec {
+                    name: "id_user".to_string(),
+                    sql_type: "uuid".to_string(),
+                },
+                StagingColumnSpec {
+                    name: "email".to_string(),
+                    sql_type: "text".to_string(),
+                },
+            ],
+        })?;
+        let mapping = build_create_mapping_table_sql(&MappingTableSpec {
+            table: "migration.map_users".to_string(),
+            old_id_column: "old_id_user".to_string(),
+            new_id_column: "new_user_id".to_string(),
+        })?;
+        let copy = build_copy_into_staging_sql(&CopyIntoStagingSpec {
+            table: "staging.users".to_string(),
+            columns: vec!["id_user".to_string(), "email".to_string()],
+        })?;
+
+        assert_eq!(staging, "CREATE TABLE IF NOT EXISTS \"staging\".\"users\" (\"id_user\" UUID, \"email\" TEXT)");
+        assert_eq!(mapping, "CREATE TABLE IF NOT EXISTS \"migration\".\"map_users\" (\"old_id_user\" TEXT PRIMARY KEY, \"new_user_id\" UUID NOT NULL UNIQUE)");
+        assert_eq!(copy, "COPY \"staging\".\"users\" (\"id_user\", \"email\") FROM STDIN WITH (FORMAT text)");
+        Ok(())
+    }
+
+    #[test]
+    fn builds_mapping_upsert_and_target_load_sql() -> Result<(), Box<dyn std::error::Error>> {
+        let upsert = build_mapping_upsert_sql(&MappingUpsertSpec {
+            staging_table: "staging.users".to_string(),
+            mapping_table: "migration.map_users".to_string(),
+            source_column: "id_user".to_string(),
+            old_id_column: "old_id_user".to_string(),
+            new_id_column: "new_user_id".to_string(),
+        })?;
+        let load = build_load_into_target_sql(&LoadIntoTargetSpec {
+            staging_table: "staging.users".to_string(),
+            target_table: "public.users".to_string(),
+            columns: vec![
+                LoadColumnSpec {
+                    target_column: "id".to_string(),
+                    expression: LoadValueExpression::PrimaryKeyMapping {
+                        mapping_table: "migration.map_users".to_string(),
+                        source_column: "id_user".to_string(),
+                        mapping_old_column: "old_id_user".to_string(),
+                        mapping_new_column: "new_user_id".to_string(),
+                    },
+                },
+                LoadColumnSpec {
+                    target_column: "email".to_string(),
+                    expression: LoadValueExpression::StagingColumn {
+                        source_column: "email".to_string(),
+                    },
+                },
+                LoadColumnSpec {
+                    target_column: "country_id".to_string(),
+                    expression: LoadValueExpression::ForeignKeyMapping {
+                        mapping_table: "migration.map_countries".to_string(),
+                        source_column: "country_id_old".to_string(),
+                        mapping_old_column: "old_country_id".to_string(),
+                        mapping_new_column: "new_country_id".to_string(),
+                        nullable: false,
+                    },
+                },
+                LoadColumnSpec {
+                    target_column: "amount".to_string(),
+                    expression: LoadValueExpression::RawExpression {
+                        sql: "ROUND({source})::integer".to_string(),
+                        source_column: Some("amount_raw".to_string()),
+                    },
+                },
+            ],
+        })?;
+
+        assert!(upsert.contains("INSERT INTO \"migration\".\"map_users\""));
+        assert!(upsert.contains("SELECT DISTINCT staging.\"id_user\", uuidv7()"));
+        assert!(load.contains("INSERT INTO \"public\".\"users\" (\"id\", \"email\", \"country_id\", \"amount\")"));
+        assert!(load.contains("LEFT JOIN \"migration\".\"map_users\" AS pk_map_0 ON pk_map_0.\"old_id_user\" = staging.\"id_user\""));
+        assert!(load.contains("LEFT JOIN \"migration\".\"map_countries\" AS fk_map_2 ON fk_map_2.\"old_country_id\" = staging.\"country_id_old\""));
+        assert!(load.contains("ROUND(staging.\"amount_raw\")::integer AS \"amount\""));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_source_placeholder_without_source_column() {
+        let error = build_load_into_target_sql(&LoadIntoTargetSpec {
+            staging_table: "staging.users".to_string(),
+            target_table: "public.users".to_string(),
+            columns: vec![LoadColumnSpec {
+                target_column: "amount".to_string(),
+                expression: LoadValueExpression::RawExpression {
+                    sql: "ROUND({source})::integer".to_string(),
+                    source_column: None,
+                },
+            }],
+        })
+        .expect_err("missing source_column should fail");
+
+        assert_eq!(
+            error,
+            SqlBuilderError::MissingExpressionSource {
+                sql: "ROUND({source})::integer".to_string(),
+            }
+        );
+    }
+}

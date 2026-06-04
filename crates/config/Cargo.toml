@@ -1,0 +1,10 @@
+[package]
+name = "migrator-config"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+url.workspace = true

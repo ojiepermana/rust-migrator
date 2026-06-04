@@ -1,0 +1,7 @@
+[package]
+name = "migrator-sqlbuilder"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true

@@ -1,0 +1,4 @@
+[package]
+name = "migrator-scheduler"
+version.workspace = true
+edition.workspace = true

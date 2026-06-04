@@ -1,0 +1,4 @@
+[package]
+name = "migrator-validator"
+version.workspace = true
+edition.workspace = true

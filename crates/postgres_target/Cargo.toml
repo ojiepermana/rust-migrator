@@ -1,0 +1,9 @@
+[package]
+name = "migrator-postgres-target"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+migrator-config = { path = "../config" }
+migrator-sqlbuilder = { path = "../sqlbuilder" }
+thiserror.workspace = true

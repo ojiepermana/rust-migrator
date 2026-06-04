@@ -1,0 +1,17 @@
+[package]
+name = "migrator-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "migrator"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+migrator-app = { path = "../app" }
+migrator-config = { path = "../config" }

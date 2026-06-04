@@ -1,0 +1,12 @@
+[package]
+name = "migrator-mysql-source"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+migrator-config = { path = "../config" }
+migrator-sqlbuilder = { path = "../sqlbuilder" }
+mysql.workspace = true
+serde.workspace = true
+thiserror.workspace = true

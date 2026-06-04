@@ -1,0 +1,1 @@
+pub const MANIFEST_VERSION: u32 = 1;

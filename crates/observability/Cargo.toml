@@ -1,0 +1,4 @@
+[package]
+name = "migrator-observability"
+version.workspace = true
+edition.workspace = true

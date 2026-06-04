@@ -1,0 +1,13 @@
+[package]
+name = "migrator-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+migrator-config = { path = "../config" }
+migrator-engine = { path = "../migrator" }
+migrator-planner = { path = "../planner" }
+
+[dev-dependencies]
+tokio.workspace = true

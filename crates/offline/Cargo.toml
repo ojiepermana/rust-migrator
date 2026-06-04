@@ -1,0 +1,4 @@
+[package]
+name = "migrator-offline"
+version.workspace = true
+edition.workspace = true
