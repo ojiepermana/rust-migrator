@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use migrator_app::{load_env_files, resolve_config_path, App, AppCommand, AppContext};
-use tracing_subscriber::EnvFilter;
+use migrator_observability::{format_operator_error, init_tracing};
 
 #[derive(Debug, Parser)]
 #[command(name = "migrator", version, about = "Rust parity scaffold for the migrator")]
@@ -67,7 +67,21 @@ struct DestructiveArgs {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
+    let exit_code = match try_main().await {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("{}", format_operator_error(&error));
+            1
+        }
+    };
+
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+async fn try_main() -> Result<()> {
     let _ = load_env_files();
     init_tracing();
 
@@ -82,11 +96,6 @@ async fn main() -> Result<()> {
     println!("{output}");
 
     Ok(())
-}
-
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).without_time().init();
 }
 
 impl From<Command> for AppCommand {
@@ -114,6 +123,58 @@ impl From<Command> for AppCommand {
             Command::Rollback(args) => AppCommand::Rollback {
                 allow_destructive: args.allow_destructive,
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_smoke_parses_primary_command_surface() {
+        let cases = [
+            vec!["migrator"],
+            vec!["migrator", "init"],
+            vec!["migrator", "plan"],
+            vec!["migrator", "precheck"],
+            vec!["migrator", "prepare"],
+            vec!["migrator", "run"],
+            vec!["migrator", "run-table", "--table", "users"],
+            vec!["migrator", "resume"],
+            vec!["migrator", "validate"],
+            vec!["migrator", "status", "--watch"],
+            vec!["migrator", "export", "--export-dir", "./tmp/export"],
+            vec!["migrator", "import", "--export-dir", "./tmp/export"],
+            vec!["migrator", "cdc", "--events", "./tmp/events.jsonl"],
+            vec!["migrator", "cutover", "--allow-destructive"],
+            vec!["migrator", "rollback", "--allow-destructive"],
+            vec![
+                "migrator",
+                "--config",
+                "./migration.yaml",
+                "--connections",
+                "./connection.yaml",
+                "plan",
+            ],
+        ];
+
+        for case in cases {
+            assert!(
+                Cli::try_parse_from(case.clone()).is_ok(),
+                "failed to parse {:?}",
+                case
+            );
+        }
+    }
+
+    #[test]
+    fn status_watch_flag_maps_to_app_command() {
+        let cli = Cli::try_parse_from(["migrator", "status", "--watch"]).expect("status args should parse");
+
+        match AppCommand::from(cli.command.expect("command should be present")) {
+            AppCommand::Status { watch } => assert!(watch),
+            other => panic!("unexpected command mapping: {other:?}"),
         }
     }
 }

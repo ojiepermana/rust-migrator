@@ -163,6 +163,27 @@ fn live_mode_runs_with_disposable_mysql_and_postgres() -> Result<(), Box<dyn Err
     assert_eq!(
         scalar_i64(
             &mut client,
+            "SELECT count(*) FROM migration.validation_report WHERE status = 'pass'"
+        )?,
+        12
+    );
+    assert_eq!(
+        scalar_i64(
+            &mut client,
+            "SELECT count(*) FROM migration.validation_report WHERE check_name = 'aggregate.sum.qty' AND status = 'pass'"
+        )?,
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            &mut client,
+            "SELECT count(*) FROM migration.validation_report WHERE check_name = 'orphan_check.transaction_id' AND status = 'pass'"
+        )?,
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            &mut client,
             "SELECT count(*) FROM public.transactions AS t JOIN public.users AS u ON u.id = t.user_id"
         )?,
         3

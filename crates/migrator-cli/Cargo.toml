@@ -15,3 +15,4 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 migrator-app = { path = "../app" }
 migrator-config = { path = "../config" }
+migrator-observability = { path = "../observability" }

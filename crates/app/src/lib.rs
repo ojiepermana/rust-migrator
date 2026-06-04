@@ -6,14 +6,22 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use migrator_cdc::{read_event_file, summarize_events};
 use migrator_config::{load_config_no_validate, load_connection_file, validate_config, MigrationConfig, TableConfig};
 use migrator_engine::{
     repository_path as jobs_repository_path, EngineStatusReport, ExecutionMode, MigrationEngine,
     PreparationReport, RunReport,
 };
+use migrator_offline::{build_manifest, load_manifest, validate_manifest, write_manifest};
 use migrator_planner::{build_plan, ExecutionPlan};
+use migrator_scheduler::{schedule_ready_tables, SchedulerCandidate, SchedulerLimits};
+use tokio::time::sleep;
+
+const STATUS_WATCH_INTERVAL_MS_ENV: &str = "MIGRATOR_STATUS_WATCH_INTERVAL_MS";
+const STATUS_WATCH_MAX_POLLS_ENV: &str = "MIGRATOR_STATUS_WATCH_MAX_POLLS";
 
 #[derive(Debug, Clone)]
 pub struct AppContext {
@@ -125,34 +133,56 @@ impl App {
             AppCommand::Status { watch } => {
                 let loaded = self.load_config(&context)?;
                 let plan = build_plan(&loaded.config);
-                let report = migration_engine(&context, &loaded.config)?.status(&loaded.config, &plan)?;
-                Ok(render_status_summary(&loaded.config, watch, &report))
+                let engine = migration_engine(&context, &loaded.config)?;
+                if watch {
+                    watch_status(&loaded.config, &plan, &engine).await
+                } else {
+                    let report = engine.status(&loaded.config, &plan)?;
+                    Ok(render_status_summary(&loaded.config, false, &report))
+                }
             }
             AppCommand::Export { export_dir } => {
                 let loaded = self.load_config(&context)?;
+                let manifest = build_manifest(&loaded.config)?;
+                let manifest_path = write_manifest(&export_dir, &manifest)?;
                 Ok(format!(
-                    "export scaffold: project={} tables={} export_dir={}",
+                    "export: project={} tables={} chunks={} export_dir={} manifest={} fingerprint={}",
                     project_name(&loaded.config),
-                    loaded.config.tables.len(),
-                    export_dir.display()
+                    manifest.tables.len(),
+                    manifest_chunk_count(&manifest),
+                    export_dir.display(),
+                    manifest_path.display(),
+                    manifest.config_fingerprint
                 ))
             }
             AppCommand::Import { export_dir } => {
                 let loaded = self.load_config(&context)?;
+                let manifest = load_manifest(&export_dir)?;
+                validate_manifest(&manifest, &loaded.config)?;
                 Ok(format!(
-                    "import scaffold: project={} tables={} export_dir={}",
+                    "import: project={} tables={} chunks={} export_dir={} manifest_project={} fingerprint={}",
                     project_name(&loaded.config),
-                    loaded.config.tables.len(),
-                    export_dir.display()
+                    manifest.tables.len(),
+                    manifest_chunk_count(&manifest),
+                    export_dir.display(),
+                    manifest.project,
+                    manifest.config_fingerprint
                 ))
             }
             AppCommand::Cdc { events } => {
                 let loaded = self.load_config(&context)?;
+                let events = read_event_file(&events)?;
+                let summary = summarize_events(&events);
                 Ok(format!(
-                    "cdc scaffold: project={} tables={} events={}",
+                    "cdc: project={} events={} inserts={} updates={} deletes={} mapping_aware={} delete_anomalies={} tables={}",
                     project_name(&loaded.config),
-                    loaded.config.tables.len(),
-                    events.display()
+                    summary.total_events,
+                    summary.inserts,
+                    summary.updates,
+                    summary.deletes,
+                    summary.mapping_aware_events,
+                    summary.delete_anomalies,
+                    format_table_counts(&summary.table_counts)
                 ))
             }
             AppCommand::Cutover {
@@ -371,14 +401,144 @@ fn render_run_summary(label: &str, config: &MigrationConfig, report: &RunReport)
 fn render_status_summary(config: &MigrationConfig, watch: bool, report: &EngineStatusReport) -> String {
     let mode = if watch { "watch" } else { "snapshot" };
     format!(
-        "status: mode={} project={} repo={} done_tables={} ready_tables={} resumable_tables={}",
+        "status: mode={} project={} repo={} done_tables={}/{} ready_tables={} resumable_tables={} statuses={} {}",
         mode,
         project_name(config),
         report.repository_path.display(),
         report.snapshot.done_tables,
+        report.snapshot.total_tables,
         report.snapshot.ready_tables.len(),
-        report.snapshot.resumable_tables.len()
+        report.snapshot.resumable_tables.len(),
+        format_status_counts(&report.snapshot),
+        format_scheduler_summary(config, &report.snapshot.ready_tables)
     )
+}
+
+async fn watch_status(
+    config: &MigrationConfig,
+    plan: &ExecutionPlan,
+    engine: &MigrationEngine,
+) -> Result<String> {
+    let interval = status_watch_interval();
+    let max_polls = status_watch_max_polls();
+    let mut lines = Vec::new();
+    let mut previous_snapshot = None;
+    let mut poll = 0usize;
+
+    loop {
+        let report = engine.status(config, plan)?;
+        if previous_snapshot.as_ref() != Some(&report.snapshot) || poll == 0 {
+            lines.push(render_status_watch_tick(&report, poll));
+            previous_snapshot = Some(report.snapshot.clone());
+        }
+
+        poll += 1;
+        if report.snapshot.resumable_tables.is_empty() || max_polls.is_some_and(|limit| poll >= limit) {
+            break;
+        }
+
+        sleep(interval).await;
+    }
+
+    Ok(lines.join("\n"))
+}
+
+fn render_status_watch_tick(report: &EngineStatusReport, poll: usize) -> String {
+    format!(
+        "status-watch: poll={} repo={} done_tables={}/{} ready_tables={} resumable_tables={} ready=[{}] resumable=[{}] statuses={}",
+        poll,
+        report.repository_path.display(),
+        report.snapshot.done_tables,
+        report.snapshot.total_tables,
+        report.snapshot.ready_tables.len(),
+        report.snapshot.resumable_tables.len(),
+        comma_or_none(&report.snapshot.ready_tables),
+        comma_or_none(&report.snapshot.resumable_tables),
+        format_status_counts(&report.snapshot)
+    )
+}
+
+fn format_scheduler_summary(config: &MigrationConfig, ready_tables: &[String]) -> String {
+    let limits = match SchedulerLimits::from_config(config) {
+        Ok(limits) => limits,
+        Err(_) => return "scheduler=unavailable".to_string(),
+    };
+    let candidates = ready_tables
+        .iter()
+        .filter_map(|table_name| {
+            config.tables.get(table_name).map(|table| SchedulerCandidate {
+                table: table_name.clone(),
+                resource_class: table.resource_class.clone(),
+                independent: table.depends_on.is_empty(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let decision = match schedule_ready_tables(config, limits, &candidates) {
+        Ok(decision) => decision,
+        Err(_) => return "scheduler=unavailable".to_string(),
+    };
+    let blocked = decision.blocked();
+    format!(
+        "scheduler_selected=[{}] scheduler_blocked=[{}]",
+        comma_or_none(&decision.selected),
+        comma_or_none(&blocked)
+    )
+}
+
+fn manifest_chunk_count(manifest: &migrator_offline::OfflineManifest) -> usize {
+    manifest.tables.iter().map(|table| table.chunks.len()).sum()
+}
+
+fn format_table_counts(table_counts: &std::collections::BTreeMap<String, usize>) -> String {
+    if table_counts.is_empty() {
+        return "none".to_string();
+    }
+    table_counts
+        .iter()
+        .map(|(table, count)| format!("{table}={count}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_status_counts(snapshot: &migrator_jobs::StatusSnapshot) -> String {
+    snapshot
+        .by_status
+        .iter()
+        .map(|(status, count)| format!("{}={count}", status_label(*status)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn status_label(status: migrator_jobs::Status) -> &'static str {
+    match status {
+        migrator_jobs::Status::Pending => "pending",
+        migrator_jobs::Status::WaitingDependency => "waiting_dependency",
+        migrator_jobs::Status::Ready => "ready",
+        migrator_jobs::Status::Running => "running",
+        migrator_jobs::Status::StagingLoaded => "staging_loaded",
+        migrator_jobs::Status::MappingGenerated => "mapping_generated",
+        migrator_jobs::Status::TargetLoaded => "target_loaded",
+        migrator_jobs::Status::Validated => "validated",
+        migrator_jobs::Status::Done => "done",
+        migrator_jobs::Status::FailedRetryable => "failed_retryable",
+        migrator_jobs::Status::FailedFatal => "failed_fatal",
+        migrator_jobs::Status::Skipped => "skipped",
+    }
+}
+
+fn status_watch_interval() -> Duration {
+    env::var(STATUS_WATCH_INTERVAL_MS_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(1))
+}
+
+fn status_watch_max_polls() -> Option<usize> {
+    env::var(STATUS_WATCH_MAX_POLLS_ENV)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
 }
 
 fn project_name(config: &MigrationConfig) -> &str {
@@ -518,12 +678,18 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::Cursor;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn env_lock() -> &'static Mutex<()> {
         static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         ENV_LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    fn lock_env() -> MutexGuard<'static, ()> {
+        env_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[tokio::test]
@@ -659,8 +825,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_summary_reports_scheduler_selection() -> Result<()> {
+        let app = App;
+        let root = unique_temp_dir("migrator-app-status-scheduler")?;
+        let config_path = write_config_fixture(&root)?;
+
+        app.run(
+            AppContext {
+                config_path: config_path.clone(),
+                connections_path: None,
+            },
+            AppCommand::Prepare,
+        )
+        .await?;
+
+        let status_output = app
+            .run(
+                AppContext {
+                    config_path: config_path.clone(),
+                    connections_path: None,
+                },
+                AppCommand::Status { watch: false },
+            )
+            .await?;
+
+        assert!(status_output.contains("scheduler_selected=[users]"), "{status_output}");
+
+        let repo = jobs_repository_path(&config_path, "demo");
+        if repo.exists() {
+            fs::remove_file(repo)?;
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn status_watch_polls_until_run_finishes() -> Result<()> {
+            let _guard = lock_env();
+            env::set_var(STATUS_WATCH_INTERVAL_MS_ENV, "1");
+            env::set_var(STATUS_WATCH_MAX_POLLS_ENV, "100");
+
+            let app = App;
+            let root = unique_temp_dir("migrator-app-status-watch")?;
+            let config_path = write_config_fixture(&root)?;
+            let context = AppContext {
+                config_path: config_path.clone(),
+                connections_path: None,
+            };
+            let loaded = app.load_config(&context)?;
+            let plan = build_plan(&loaded.config);
+
+            app.run(context.clone(), AppCommand::Prepare).await?;
+
+            let watch_context = context.clone();
+            let watch_config = loaded.config.clone();
+            let watch_plan = plan.clone();
+            let runner = std::thread::spawn(move || -> Result<()> {
+                std::thread::sleep(Duration::from_millis(25));
+                migration_engine(&watch_context, &watch_config)?.run(&watch_config, &watch_plan)?;
+                Ok(())
+            });
+
+            let output = app.run(context.clone(), AppCommand::Status { watch: true }).await?;
+            runner.join().expect("runner thread should not panic")?;
+
+            assert!(output.contains("status-watch: poll=0"));
+            assert!(output.matches("status-watch: poll=").count() >= 2, "{output}");
+            assert!(output.contains("done_tables=1/1"), "{output}");
+            assert!(output.contains("statuses=done=1"), "{output}");
+
+            let repo = jobs_repository_path(&config_path, "demo");
+            if repo.exists() {
+                fs::remove_file(repo)?;
+            }
+            env::remove_var(STATUS_WATCH_INTERVAL_MS_ENV);
+            env::remove_var(STATUS_WATCH_MAX_POLLS_ENV);
+            fs::remove_dir_all(root)?;
+            Ok(())
+    }
+
+    #[tokio::test]
     async fn plan_uses_auto_detected_connection_file() -> Result<()> {
-        let _guard = env_lock().lock().expect("env lock");
+        let _guard = lock_env();
         let app = App;
         let root = unique_temp_dir("migrator-app-connection")?;
         let config_path = write_named_source_fixture(&root)?;
@@ -692,9 +938,133 @@ mysql_sources:
         Ok(())
     }
 
+    #[tokio::test]
+    async fn export_and_import_use_offline_manifest() -> Result<()> {
+        let app = App;
+        let root = unique_temp_dir("migrator-app-export-import")?;
+        let config_path = write_config_fixture(&root)?;
+        let export_dir = root.join("export");
+
+        let export_output = app
+            .run(
+                AppContext {
+                    config_path: config_path.clone(),
+                    connections_path: None,
+                },
+                AppCommand::Export {
+                    export_dir: export_dir.clone(),
+                },
+            )
+            .await?;
+        let import_output = app
+            .run(
+                AppContext {
+                    config_path,
+                    connections_path: None,
+                },
+                AppCommand::Import {
+                    export_dir: export_dir.clone(),
+                },
+            )
+            .await?;
+
+        assert!(export_output.contains("export:"));
+        assert!(export_output.contains("chunks=1"));
+        assert!(export_dir.join("manifest.yaml").exists());
+        assert!(import_output.contains("import:"));
+        assert!(import_output.contains("manifest_project=demo"));
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cdc_command_reads_jsonl_events() -> Result<()> {
+        let app = App;
+        let root = unique_temp_dir("migrator-app-cdc")?;
+        let config_path = write_config_fixture(&root)?;
+        let events_path = root.join("events.jsonl");
+        fs::write(
+            &events_path,
+            concat!(
+                "{\"table\":\"users\",\"kind\":\"insert\",\"source_key\":\"1\",\"payload\":{\"id\":1},\"mapping_aware\":true}\n",
+                "{\"table\":\"users\",\"kind\":\"update\",\"source_key\":\"1\",\"payload\":{\"name\":\"B\"},\"mapping_aware\":true}\n"
+            ),
+        )?;
+
+        let output = app
+            .run(
+                AppContext {
+                    config_path,
+                    connections_path: None,
+                },
+                AppCommand::Cdc { events: events_path },
+            )
+            .await?;
+
+        assert!(output.contains("cdc:"));
+        assert!(output.contains("events=2"));
+        assert!(output.contains("inserts=1"));
+        assert!(output.contains("updates=1"));
+        assert!(output.contains("tables=users=2"));
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cutover_requires_destructive_opt_in() -> Result<()> {
+        let app = App;
+        let root = unique_temp_dir("migrator-app-cutover-guard")?;
+        let config_path = write_config_fixture(&root)?;
+
+        let error = app
+            .run(
+                AppContext {
+                    config_path,
+                    connections_path: None,
+                },
+                AppCommand::Cutover {
+                    allow_destructive: false,
+                },
+            )
+            .await
+            .expect_err("cutover should reject missing destructive flag");
+
+        assert!(error.to_string().contains("cutover requires --allow-destructive"));
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rollback_requires_destructive_opt_in() -> Result<()> {
+        let app = App;
+        let root = unique_temp_dir("migrator-app-rollback-guard")?;
+        let config_path = write_config_fixture(&root)?;
+
+        let error = app
+            .run(
+                AppContext {
+                    config_path,
+                    connections_path: None,
+                },
+                AppCommand::Rollback {
+                    allow_destructive: false,
+                },
+            )
+            .await
+            .expect_err("rollback should reject missing destructive flag");
+
+        assert!(error.to_string().contains("rollback requires --allow-destructive"));
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[test]
     fn dotenv_parser_keeps_existing_env_and_handles_quotes() {
-        let _guard = env_lock().lock().expect("env lock");
+        let _guard = lock_env();
         env::remove_var("MYSQL_DSN_TEST");
         env::set_var("KEEP_ME", "preset");
 
@@ -712,7 +1082,7 @@ mysql_sources:
 
     #[test]
     fn execution_mode_defaults_to_record() -> Result<()> {
-        let _guard = env_lock().lock().expect("env lock");
+        let _guard = lock_env();
         env::remove_var("MIGRATOR_EXECUTION_MODE");
 
         assert_eq!(resolve_execution_mode()?, ExecutionMode::Record);
@@ -721,7 +1091,7 @@ mysql_sources:
 
     #[test]
     fn execution_mode_reads_live_from_env() -> Result<()> {
-        let _guard = env_lock().lock().expect("env lock");
+        let _guard = lock_env();
         env::set_var("MIGRATOR_EXECUTION_MODE", "live");
 
         assert_eq!(resolve_execution_mode()?, ExecutionMode::Live);

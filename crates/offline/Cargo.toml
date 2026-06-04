@@ -2,3 +2,10 @@
 name = "migrator-offline"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+migrator-config = { path = "../config" }
+migrator-mysql-source = { path = "../mysql_source" }
+serde.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true

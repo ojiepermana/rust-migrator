@@ -19,6 +19,9 @@ use migrator_postgres_target::{
     BootstrapPlan, TableTargetPlan, TargetOperation, TargetPlanError,
 };
 use migrator_sqlbuilder::{quote_postgres_identifier, SqlBuilderError};
+use migrator_validator::{
+    build_table_validation_plan, TableValidationPlan, ValidationCheck, ValidatorError,
+};
 use mysql::{prelude::Queryable, Opts, Pool, Value as MySqlValue};
 use postgres::{Client, NoTls};
 use thiserror::Error;
@@ -143,6 +146,7 @@ struct TableExecutionPlan {
     source_connection: Option<MySqlConnectionSpec>,
     source_chunks: Vec<RuntimeSourceChunk>,
     target: TableTargetPlan,
+    validation: TableValidationPlan,
 }
 
 /// Orchestrates checkpointed migration execution.
@@ -384,6 +388,7 @@ impl MigrationEngine {
         }
         run.transition_table(&table_plan.table, Status::TargetLoaded, None)?;
         self.repository.save(run)?;
+        self.record_table_validation(table_plan)?;
         run.transition_table(&table_plan.table, Status::Validated, None)?;
         self.repository.save(run)?;
         run.transition_table(&table_plan.table, Status::Done, None)?;
@@ -456,6 +461,12 @@ impl MigrationEngine {
         }
         run.transition_table(&table_plan.table, Status::TargetLoaded, None)?;
         self.repository.save(run)?;
+        self.record_table_validation(table_plan)?;
+        if let Err(error) = self.execute_table_validation(config, &mut executor, table_plan) {
+            run.transition_table(&table_plan.table, Status::FailedFatal, Some(&error.to_string()))?;
+            self.repository.save(run)?;
+            return Err(error);
+        }
         run.transition_table(&table_plan.table, Status::Validated, None)?;
         self.repository.save(run)?;
         run.transition_table(&table_plan.table, Status::Done, None)?;
@@ -554,6 +565,218 @@ impl MigrationEngine {
             "postgres",
             &format!("ANALYZE {}", table_plan.target.target_table),
         )
+    }
+
+    fn record_table_validation(&self, table_plan: &TableExecutionPlan) -> Result<(), EngineError> {
+        for check in &table_plan.validation.checks {
+            match check {
+                ValidationCheck::Count(count) => {
+                    self.record_execution(
+                        TablePhase::Validate,
+                        &table_plan.table,
+                        None,
+                        "mysql",
+                        &count.source_sql,
+                    )?;
+                    self.record_execution(
+                        TablePhase::Validate,
+                        &table_plan.table,
+                        None,
+                        "postgres",
+                        &count.target_sql,
+                    )?;
+                }
+                ValidationCheck::MappingCompleteness(check) => {
+                    self.record_execution(
+                        TablePhase::Validate,
+                        &table_plan.table,
+                        None,
+                        "mysql",
+                        &check.source_sql,
+                    )?;
+                    self.record_execution(
+                        TablePhase::Validate,
+                        &table_plan.table,
+                        None,
+                        "postgres",
+                        &check.target_sql,
+                    )?;
+                }
+                ValidationCheck::RelationIntegrity(check) => {
+                    self.record_execution(
+                        TablePhase::Validate,
+                        &table_plan.table,
+                        None,
+                        "postgres",
+                        &check.target_sql,
+                    )?;
+                }
+                ValidationCheck::OrphanCheck(check) => {
+                    self.record_execution(
+                        TablePhase::Validate,
+                        &table_plan.table,
+                        None,
+                        "postgres",
+                        &check.target_sql,
+                    )?;
+                }
+                ValidationCheck::Aggregate(check) => {
+                    self.record_execution(
+                        TablePhase::Validate,
+                        &table_plan.table,
+                        None,
+                        "mysql",
+                        &check.source_sql,
+                    )?;
+                    self.record_execution(
+                        TablePhase::Validate,
+                        &table_plan.table,
+                        None,
+                        "postgres",
+                        &check.target_sql,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_table_validation(
+        &self,
+        config: &MigrationConfig,
+        executor: &mut LiveTableExecutor,
+        table_plan: &TableExecutionPlan,
+    ) -> Result<(), EngineError> {
+        for check in &table_plan.validation.checks {
+            match check {
+                ValidationCheck::Count(count) => {
+                    let source_rows = executor.query_mysql_count(&table_plan.table, &count.source_sql)?;
+                    let target_rows = executor.query_postgres_count(&table_plan.table, &count.target_sql)?;
+                    let detail = format!("source_rows={source_rows} target_rows={target_rows}");
+                    let passed = source_rows == target_rows;
+                    let report_name = check.report_name();
+
+                    executor.replace_validation_report(
+                        &table_plan.table,
+                        &table_plan.validation.report_table,
+                        project_name(config),
+                        &table_plan.table,
+                        report_name,
+                        if passed { "pass" } else { "fail" },
+                        &detail,
+                    )?;
+
+                    if !passed {
+                        return Err(EngineError::ValidationFailed {
+                            table: table_plan.table.clone(),
+                            check: report_name.to_string(),
+                            detail,
+                        });
+                    }
+                }
+                ValidationCheck::MappingCompleteness(check) => {
+                    let source_rows = executor.query_mysql_count(&table_plan.table, &check.source_sql)?;
+                    let target_rows = executor.query_postgres_count(&table_plan.table, &check.target_sql)?;
+                    let detail = format!("source_rows={source_rows} target_rows={target_rows}");
+                    let passed = source_rows == target_rows;
+
+                    executor.replace_validation_report(
+                        &table_plan.table,
+                        &table_plan.validation.report_table,
+                        project_name(config),
+                        &table_plan.table,
+                        &check.report_name,
+                        if passed { "pass" } else { "fail" },
+                        &detail,
+                    )?;
+
+                    if !passed {
+                        return Err(EngineError::ValidationFailed {
+                            table: table_plan.table.clone(),
+                            check: check.report_name.clone(),
+                            detail,
+                        });
+                    }
+                }
+                ValidationCheck::RelationIntegrity(check) => {
+                    let unexpected_rows = executor.query_postgres_count(&table_plan.table, &check.target_sql)?;
+                    let detail = format!("unexpected_rows={unexpected_rows}");
+                    let passed = unexpected_rows == 0;
+
+                    executor.replace_validation_report(
+                        &table_plan.table,
+                        &table_plan.validation.report_table,
+                        project_name(config),
+                        &table_plan.table,
+                        &check.report_name,
+                        if passed { "pass" } else { "fail" },
+                        &detail,
+                    )?;
+
+                    if !passed {
+                        return Err(EngineError::ValidationFailed {
+                            table: table_plan.table.clone(),
+                            check: check.report_name.clone(),
+                            detail,
+                        });
+                    }
+                }
+                ValidationCheck::OrphanCheck(check) => {
+                    let unexpected_rows = executor.query_postgres_count(&table_plan.table, &check.target_sql)?;
+                    let detail = format!("unexpected_rows={unexpected_rows}");
+                    let passed = unexpected_rows == 0;
+
+                    executor.replace_validation_report(
+                        &table_plan.table,
+                        &table_plan.validation.report_table,
+                        project_name(config),
+                        &table_plan.table,
+                        &check.report_name,
+                        if passed { "pass" } else { "fail" },
+                        &detail,
+                    )?;
+
+                    if !passed {
+                        return Err(EngineError::ValidationFailed {
+                            table: table_plan.table.clone(),
+                            check: check.report_name.clone(),
+                            detail,
+                        });
+                    }
+                }
+                ValidationCheck::Aggregate(check) => {
+                    let source_value = executor.query_mysql_text(&table_plan.table, &check.source_sql)?;
+                    let target_value = executor.query_postgres_text(&table_plan.table, &check.target_sql)?;
+                    let normalized_source = normalize_validation_scalar(&source_value);
+                    let normalized_target = normalize_validation_scalar(&target_value);
+                    let detail = format!(
+                        "source_value={} target_value={}",
+                        normalized_source, normalized_target
+                    );
+                    let passed = normalized_source == normalized_target;
+
+                    executor.replace_validation_report(
+                        &table_plan.table,
+                        &table_plan.validation.report_table,
+                        project_name(config),
+                        &table_plan.table,
+                        &check.report_name,
+                        if passed { "pass" } else { "fail" },
+                        &detail,
+                    )?;
+
+                    if !passed {
+                        return Err(EngineError::ValidationFailed {
+                            table: table_plan.table.clone(),
+                            check: check.report_name.clone(),
+                            detail,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn record_execution(
@@ -699,6 +922,7 @@ fn build_table_execution_plans(
                 .cloned()
                 .expect("source plan must exist for every table");
             let target = build_table_plan(config, table_name)?;
+            let validation = build_table_validation_plan(config, table_name)?;
             Ok((
                 table_name.clone(),
                 TableExecutionPlan {
@@ -715,6 +939,7 @@ fn build_table_execution_plans(
                     source_connection,
                     source_chunks,
                     target,
+                    validation,
                 },
             ))
         })
@@ -762,6 +987,14 @@ fn reconcile_run(run: &mut JobRun, table_plans: &BTreeMap<String, TableExecution
     run.refresh_waiting_tables();
 }
 
+fn project_name(config: &MigrationConfig) -> &str {
+    config
+        .project
+        .as_ref()
+        .map(|project| project.name.as_str())
+        .unwrap_or("unknown")
+}
+
 fn sanitize_project_name(project_name: &str) -> String {
     let mut sanitized = String::with_capacity(project_name.len());
     for ch in project_name.chars() {
@@ -795,6 +1028,20 @@ fn mysql_literal(value: &migrator_mysql_source::ChunkParameterValue) -> String {
         migrator_mysql_source::ChunkParameterValue::Text(value) => {
             format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
         }
+    }
+}
+
+fn normalize_validation_scalar(value: &str) -> String {
+    let trimmed = value.trim();
+    if let Some((whole, fraction)) = trimmed.split_once('.') {
+        let fraction = fraction.trim_end_matches('0');
+        if fraction.is_empty() {
+            whole.to_string()
+        } else {
+            format!("{whole}.{fraction}")
+        }
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -922,6 +1169,104 @@ impl LiveTableExecutor {
             table: table.to_string(),
             source,
         })
+    }
+
+    fn query_mysql_count(&mut self, table: &str, sql: &str) -> Result<u64, EngineError> {
+        let mut source_conn = self.source_pool.get_conn().map_err(|source| EngineError::MySql {
+            table: table.to_string(),
+            source,
+        })?;
+        let value = source_conn
+            .query_first::<u64, _>(sql)
+            .map_err(|source| EngineError::MySql {
+                table: table.to_string(),
+                source,
+            })?
+            .ok_or_else(|| EngineError::MissingValidationResult {
+                table: table.to_string(),
+                system: "mysql",
+            })?;
+        Ok(value)
+    }
+
+    fn query_mysql_text(&mut self, table: &str, sql: &str) -> Result<String, EngineError> {
+        let mut source_conn = self.source_pool.get_conn().map_err(|source| EngineError::MySql {
+            table: table.to_string(),
+            source,
+        })?;
+        source_conn
+            .query_first::<String, _>(sql)
+            .map_err(|source| EngineError::MySql {
+                table: table.to_string(),
+                source,
+            })?
+            .ok_or_else(|| EngineError::MissingValidationResult {
+                table: table.to_string(),
+                system: "mysql",
+            })
+    }
+
+    fn query_postgres_count(&mut self, table: &str, sql: &str) -> Result<u64, EngineError> {
+        let value = self
+            .target_client
+            .query_one(sql, &[])
+            .map_err(|source| EngineError::Postgres {
+                table: table.to_string(),
+                source,
+            })?
+            .get::<_, i64>(0);
+        u64::try_from(value).map_err(|_| EngineError::InvalidValidationCount {
+            table: table.to_string(),
+            system: "postgres",
+            value,
+        })
+    }
+
+    fn query_postgres_text(&mut self, table: &str, sql: &str) -> Result<String, EngineError> {
+        self.target_client
+            .query_one(sql, &[])
+            .map_err(|source| EngineError::Postgres {
+                table: table.to_string(),
+                source,
+            })
+            .map(|row| row.get::<_, String>(0))
+    }
+
+    fn replace_validation_report(
+        &mut self,
+        table: &str,
+        report_table: &str,
+        project: &str,
+        table_name: &str,
+        check_name: &str,
+        status: &str,
+        detail: &str,
+    ) -> Result<(), EngineError> {
+        let report_table = quote_postgres_identifier(report_table)?;
+        let delete_sql = format!(
+            "DELETE FROM {report_table} WHERE project = $1 AND table_name = $2 AND check_name = $3"
+        );
+        self.target_client
+            .execute(&delete_sql, &[&project, &table_name, &check_name])
+            .map_err(|source| EngineError::Postgres {
+                table: table.to_string(),
+                source,
+            })?;
+
+        let insert_sql = format!(
+            "INSERT INTO {report_table} (project, table_name, check_name, status, detail) VALUES ($1, $2, $3, $4, $5)"
+        );
+        self.target_client
+            .execute(
+                &insert_sql,
+                &[&project, &table_name, &check_name, &status, &detail],
+            )
+            .map_err(|source| EngineError::Postgres {
+                table: table.to_string(),
+                source,
+            })?;
+
+        Ok(())
     }
 }
 
@@ -1071,12 +1416,31 @@ pub enum EngineError {
         #[source]
         source: std::io::Error,
     },
+    #[error("validation for table `{table}` check `{check}` failed: {detail}")]
+    ValidationFailed {
+        table: String,
+        check: String,
+        detail: String,
+    },
+    #[error("validation query for table `{table}` returned no row on {system}")]
+    MissingValidationResult {
+        table: String,
+        system: &'static str,
+    },
+    #[error("validation query for table `{table}` returned invalid count {value} on {system}")]
+    InvalidValidationCount {
+        table: String,
+        system: &'static str,
+        value: i64,
+    },
     #[error(transparent)]
     Jobs(#[from] JobsError),
     #[error(transparent)]
     Source(#[from] SourcePlanError),
     #[error(transparent)]
     Target(#[from] TargetPlanError),
+    #[error(transparent)]
+    Validator(#[from] ValidatorError),
     #[error(transparent)]
     Sql(#[from] SqlBuilderError),
 }
@@ -1123,6 +1487,8 @@ mod tests {
         assert!(execution_log.contains("phase=prepare table=users"));
         assert!(execution_log.contains("system=mysql sql=SELECT src.`id_user`"));
         assert!(execution_log.contains("system=postgres sql=COPY \"staging\".\"users\""));
+        assert!(execution_log.contains("phase=validate table=users chunk=- system=mysql sql=SELECT COUNT(*) FROM `users` AS src"));
+        assert!(execution_log.contains("phase=validate table=users chunk=- system=postgres sql=SELECT COUNT(*) FROM \"public\".\"users\""));
         assert!(execution_log.contains("system=postgres sql=ANALYZE public.users"));
 
         std::fs::remove_dir_all(root)?;

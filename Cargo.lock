@@ -817,15 +817,24 @@ name = "migrator-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "migrator-cdc",
  "migrator-config",
  "migrator-engine",
+ "migrator-jobs",
+ "migrator-offline",
  "migrator-planner",
+ "migrator-scheduler",
  "tokio",
 ]
 
 [[package]]
 name = "migrator-cdc"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "migrator-cli"
@@ -835,6 +844,7 @@ dependencies = [
  "clap",
  "migrator-app",
  "migrator-config",
+ "migrator-observability",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -860,6 +870,7 @@ dependencies = [
  "migrator-planner",
  "migrator-postgres-target",
  "migrator-sqlbuilder",
+ "migrator-validator",
  "mysql",
  "postgres",
  "thiserror",
@@ -889,10 +900,22 @@ dependencies = [
 [[package]]
 name = "migrator-observability"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tracing-subscriber",
+ "url",
+]
 
 [[package]]
 name = "migrator-offline"
 version = "0.1.0"
+dependencies = [
+ "migrator-config",
+ "migrator-mysql-source",
+ "serde",
+ "serde_yaml",
+ "thiserror",
+]
 
 [[package]]
 name = "migrator-planner"
@@ -913,6 +936,10 @@ dependencies = [
 [[package]]
 name = "migrator-scheduler"
 version = "0.1.0"
+dependencies = [
+ "migrator-config",
+ "thiserror",
+]
 
 [[package]]
 name = "migrator-sqlbuilder"
@@ -924,6 +951,11 @@ dependencies = [
 [[package]]
 name = "migrator-validator"
 version = "0.1.0"
+dependencies = [
+ "migrator-config",
+ "migrator-sqlbuilder",
+ "thiserror",
+]
 
 [[package]]
 name = "miniz_oxide"

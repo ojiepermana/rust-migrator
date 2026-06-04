@@ -2,3 +2,7 @@
 name = "migrator-scheduler"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+migrator-config = { path = "../config" }
+thiserror.workspace = true
