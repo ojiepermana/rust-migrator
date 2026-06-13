@@ -742,8 +742,10 @@ tables:
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn fail_fast_cancels_remaining_tables() {
-        // Serialize with global = 1 so the first table runs and fails before any
-        // other acquires its permit; default fail_fast skips the rest.
+        // Serialize with global = 1: whichever table the runtime schedules first
+        // fails and sets the cancel flag before releasing its permit, so every
+        // later table is skipped. Making all tables fail keeps the assertion
+        // independent of scheduling order (which is nondeterministic).
         let config = scheduler_config(runtime(1, 10), &[("small", 10, 10)]);
         let scheduler = BoundedScheduler::from_config(&config).expect("scheduler builds");
         let tables = (0..4)
@@ -758,25 +760,17 @@ tables:
         let r = ran.clone();
 
         let result: Result<RunOutcome, RunFailure<String>> = scheduler
-            .run_plan("run", tables, Arc::new(NoopProgressSink), move |ctx| {
+            .run_plan("run", tables, Arc::new(NoopProgressSink), move |_ctx| {
                 let r = r.clone();
                 async move {
                     r.fetch_add(1, Ordering::SeqCst);
-                    if ctx.spec.table == "t0" {
-                        sleep(Duration::from_millis(10)).await;
-                        return Err("boom".to_string());
-                    }
-                    sleep(Duration::from_millis(40)).await;
-                    Ok(())
+                    Err("boom".to_string())
                 }
             })
             .await;
 
         match result {
-            Err(RunFailure::Table { table, error }) => {
-                assert_eq!(table, "t0");
-                assert_eq!(error, "boom");
-            }
+            Err(RunFailure::Table { error, .. }) => assert_eq!(error, "boom"),
             other => panic!("expected table failure, got {other:?}"),
         }
         assert_eq!(ran.load(Ordering::SeqCst), 1, "fail-fast should stop after the first table");
