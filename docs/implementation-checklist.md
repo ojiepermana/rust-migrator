@@ -77,14 +77,14 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 
 ### `crates/scheduler`
 
-- [ ] Implement scheduler berbasis `tokio` dengan semaphore global `max_parallel_tables`.
-- [ ] Tambahkan limiter `max_parallel_independent_tables` untuk table tanpa dependency.
-- [ ] Tambahkan limiter per resource class untuk `max_parallel_tables`.
-- [ ] Tambahkan limiter per resource class untuk `max_parallel_chunks`.
-- [ ] Pastikan semua table task dan chunk task selalu lewat limiter; tidak ada spawn bebas.
-- [ ] Propagate cancellation/failure dari table ke chunk dan dari run ke worker dengan rapi.
-- [ ] Integrasikan hook progress dan metric dari `observability` tanpa coupling ke DB repository.
-- [ ] Gate: test limiter membuktikan parallelism tidak melampaui limit global, independent, class table, dan class chunk.
+- [x] Implement scheduler berbasis `tokio` dengan semaphore global `max_parallel_tables`.
+- [x] Tambahkan limiter `max_parallel_independent_tables` untuk table tanpa dependency.
+- [x] Tambahkan limiter per resource class untuk `max_parallel_tables`.
+- [x] Tambahkan limiter per resource class untuk `max_parallel_chunks`.
+- [ ] Pastikan semua table task dan chunk task selalu lewat limiter; tidak ada spawn bebas. (scheduler enforces this internally via `run_plan`/`ChunkScope`; engine wiring still pending)
+- [x] Propagate cancellation/failure dari table ke chunk dan dari run ke worker dengan rapi.
+- [x] Integrasikan hook progress dan metric dari `observability` tanpa coupling ke DB repository.
+- [x] Gate: test limiter membuktikan parallelism tidak melampaui limit global, independent, class table, dan class chunk.
 
 ### `crates/migrator`
 
@@ -184,13 +184,13 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 
 ### `crates/observability`
 
-- [ ] Setup `tracing` dan `tracing-subscriber` dengan format structured log yang stabil.
-- [ ] Sertakan field operasional: `run_id`, `table`, `chunk_key`, `status`, `duration_ms`, `source_rows`, `staging_rows`, `target_rows`, `error_type`, dan `error_message`.
-- [ ] Implement masking DSN, password, token, dan connection string sebelum log/render.
-- [ ] Definisikan error classification minimal: `retryable`, `fatal`, `data_quality`, `configuration`, dan `infrastructure`.
-- [ ] Implement progress renderer untuk table/chunk progress.
+- [x] Setup `tracing` dan `tracing-subscriber` dengan format structured log yang stabil.
+- [x] Sertakan field operasional: `run_id`, `table`, `chunk_key`, `status`, `duration_ms`, `source_rows`, `staging_rows`, `target_rows`, `error_type`, dan `error_message`.
+- [x] Implement masking DSN, password, token, dan connection string sebelum log/render.
+- [x] Definisikan error classification minimal: `retryable`, `fatal`, `data_quality`, `configuration`, dan `infrastructure`.
+- [x] Implement progress renderer untuk table/chunk progress.
 - [ ] Implement status snapshot dan watch mode interface yang dipakai `crates/jobs` dan `crates/app`.
-- [ ] Gate: log test membuktikan secret termask dan field wajib tetap ada.
+- [x] Gate: log test membuktikan secret termask dan field wajib tetap ada.
 
 ### Cross-crate contracts
 
@@ -211,7 +211,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [ ] Chunk generation untuk `id_range`, `date_range`, `parent_date_range`, `uuid_hash_range`, dan `custom_sql`.
 - [x] SQL identifier allowlist, quoting, parameter binding, mapping SQL, target load SQL, dan FK join builder.
 - [x] State transition table/chunk job dan progress-rank atau `AtLeast` resume semantics.
-- [ ] Scheduler limiter calculation untuk global, independent, per-class table, dan per-class chunk.
+- [x] Scheduler limiter calculation untuk global, independent, per-class table, dan per-class chunk.
 - [x] `.env` parsing dan `connection.yaml` resolution dengan precedence `env -> connection.yaml -> error`.
 - [x] Offline manifest dan copy-format writer/reader.
 - [ ] Progress renderer, status snapshot, masking secret, dan structured log field wajib.

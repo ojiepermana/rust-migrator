@@ -910,6 +910,7 @@ name = "migrator-observability"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "tracing",
  "tracing-subscriber",
  "url",
 ]
@@ -947,7 +948,9 @@ name = "migrator-scheduler"
 version = "0.1.0"
 dependencies = [
  "migrator-config",
+ "migrator-observability",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

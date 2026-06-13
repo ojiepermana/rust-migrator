@@ -5,4 +5,6 @@ edition.workspace = true
 
 [dependencies]
 migrator-config = { path = "../config" }
+migrator-observability = { path = "../observability" }
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
