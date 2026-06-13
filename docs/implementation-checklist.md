@@ -70,7 +70,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] Implement topological sort dan stage builder untuk menentukan table yang boleh parallel.
 - [x] Implement cycle detection dengan report path yang jelas untuk operator.
 - [x] Collapse `migration_groups` menjadi node group saat strategy `load_all_mapping_first` dipakai.
-- [ ] Hitung runnability summary: blocked, ready, cyclic/grouped, missing dependency, dan resource class summary.
+- [x] Hitung runnability summary: blocked, ready, cyclic/grouped, missing dependency, dan resource class summary.
 - [x] Pertahankan urutan stage deterministik agar output `plan` stabil antar run.
 - [x] Ekspor model plan murni tanpa I/O DB agar mudah diuji unit.
 - [ ] Gate: output `plan` untuk fixture config sama secara semantik dengan Go, termasuk stage dan cycle handling.
