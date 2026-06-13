@@ -281,6 +281,7 @@ mod tests {
         let config = load_config_str(
             r#"
 project: { name: demo }
+runtime: { max_parallel_tables: 2 }
 resource_classes:
   small: { max_parallel_tables: 2, max_parallel_chunks: 1 }
 mysql: { dsn_env: MYSQL_DSN }
@@ -330,6 +331,7 @@ tables:
         let config = load_config_str(
             r#"
 project: { name: demo }
+runtime: { max_parallel_tables: 2 }
 resource_classes:
   medium: { max_parallel_tables: 2, max_parallel_chunks: 2 }
 mysql: { dsn_env: MYSQL_DSN }
@@ -375,6 +377,7 @@ migration_groups:
         let config = load_config_str(
             r#"
 project: { name: demo }
+runtime: { max_parallel_tables: 2 }
 resource_classes:
   medium: { max_parallel_tables: 2, max_parallel_chunks: 2 }
 mysql: { dsn_env: MYSQL_DSN }
