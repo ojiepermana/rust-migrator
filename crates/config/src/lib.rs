@@ -1204,6 +1204,61 @@ mod tests {
         assert!(error.to_string().contains("unknown mysql source `archive`"));
     }
 
+    #[test]
+    fn rejects_foreign_key_with_invalid_identifier() {
+        let yaml = r#"
+project: { name: demo }
+runtime: { max_parallel_tables: 1 }
+mysql: { dsn_env: MYSQL_DSN }
+postgres: { dsn_env: POSTGRES_DSN }
+resource_classes:
+  small: { max_parallel_tables: 1, max_parallel_chunks: 1 }
+tables:
+  transactions:
+    source_table: transactions
+    target_table: transactions
+    mysql_source: default
+    mode: parent_with_mapping
+    resource_class: small
+    primary_key: { source: id, target: id }
+    mapping: { table: migration.map_transactions, old_column: old_id, new_column: new_id }
+    foreign_keys:
+      - { source_column: "user id", target_column: user_id, mapping_table: migration.map_users, mapping_old_column: old_id, mapping_new_column: new_id, nullable: false }
+    columns:
+      - { source: id, target: id, kind: primary_key_mapping }
+"#;
+
+        let error = load_config_str(yaml).expect_err("invalid FK identifier must fail");
+
+        assert!(error.to_string().contains("foreign_keys.source_column"));
+        assert!(error.to_string().contains("invalid identifier"));
+    }
+
+    #[test]
+    fn rejects_large_table_without_chunk() {
+        let yaml = r#"
+project: { name: demo }
+runtime: { max_parallel_tables: 1 }
+mysql: { dsn_env: MYSQL_DSN }
+postgres: { dsn_env: POSTGRES_DSN }
+resource_classes:
+  large: { max_parallel_tables: 1, max_parallel_chunks: 4 }
+tables:
+  events:
+    source_table: events
+    target_table: events
+    mysql_source: default
+    mode: direct_copy
+    resource_class: large
+    columns:
+      - { source: id, target: id, kind: direct }
+"#;
+
+        let error = load_config_str(yaml).expect_err("large table without chunk must fail");
+
+        assert!(error.to_string().contains("chunk config is required"));
+    }
+
         #[test]
         fn loads_cdc_delete_policy() -> Result<(), ConfigError> {
                 let yaml = r#"

@@ -1146,6 +1146,78 @@ mod tests {
         }
 
     #[test]
+    fn builds_uuid_hash_range_descriptor() -> Result<(), Box<dyn std::error::Error>> {
+        let config = load_config_str(&base_config(
+            r#"
+  users:
+    source_table: users
+    target_table: users
+    mysql_source: default
+    mode: huge_table
+    resource_class: large
+    chunk: { type: uuid_hash_range, column: external_uuid, size: 16 }
+    primary_key: { source: external_uuid, target: id }
+    mapping: { table: migration.map_users, old_column: old_uuid, new_column: new_user_id }
+    columns: [{ source: external_uuid, target: id, kind: primary_key_mapping }]
+"#,
+        ))?;
+
+        let left = build_source_plan(&config, "users")?;
+        let right = build_source_plan(&config, "users")?;
+
+        assert_eq!(left.chunks[0].strategy, ChunkStrategy::UuidHashRange);
+        assert_eq!(left.chunks[0].boundary_label, "column=external_uuid:buckets=16");
+        assert_eq!(
+            left.chunks[0].key.0,
+            "users:default:uuid_hash_range:column=external_uuid:buckets=16"
+        );
+        // Buckets are stable across runs for the same config.
+        assert_eq!(left.chunks[0].key, right.chunks[0].key);
+        assert_eq!(
+            left.chunks[0].read_contract.predicate,
+            ChunkPredicate::UuidHashRange {
+                column: "external_uuid".to_string(),
+                buckets: 16,
+            }
+        );
+        assert!(left.chunks[0]
+            .read_contract
+            .sql
+            .contains("MOD(CRC32(CAST(COALESCE(src.`external_uuid`, '') AS CHAR)), 16) = :bucket_index"));
+        Ok(())
+    }
+
+    #[test]
+    fn builds_custom_sql_descriptor() -> Result<(), Box<dyn std::error::Error>> {
+        let config = load_config_str(&base_config(
+            r#"
+  events:
+    source_table: events
+    target_table: events
+    mysql_source: default
+    mode: direct_copy
+    resource_class: small
+    chunk: { type: custom_sql, sql: "MOD(id_event, 4) = 0" }
+    columns: [{ source: id_event, target: id, kind: direct }]
+"#,
+        ))?;
+
+        let plan = build_source_plan(&config, "events")?;
+
+        assert_eq!(plan.chunks[0].strategy, ChunkStrategy::CustomSql);
+        assert_eq!(plan.chunks[0].boundary_label, "sql=MOD(id_event, 4) = 0");
+        assert_eq!(
+            plan.chunks[0].read_contract.predicate,
+            ChunkPredicate::CustomSql {
+                sql: "MOD(id_event, 4) = 0".to_string(),
+            }
+        );
+        // The operator predicate is wrapped and applied verbatim after guarding.
+        assert!(plan.chunks[0].read_contract.sql.contains("(MOD(id_event, 4) = 0)"));
+        Ok(())
+    }
+
+    #[test]
     fn resolves_mysql_connections_from_env() -> Result<(), Box<dyn std::error::Error>> {
         let _guard = env_lock().lock().expect("env lock");
         std::env::set_var("MYSQL_DSN", "mysql://default");

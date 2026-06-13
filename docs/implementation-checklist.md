@@ -158,7 +158,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] Pastikan `failed_retryable` dan `failed_fatal` tidak dianggap selesai.
 - [ ] Implement repository PostgreSQL untuk create/update/read job table dan chunk job.
 - [ ] Simpan metric row count/checksum per chunk bila tersedia.
-- [ ] Implement status snapshot untuk `status` dan stream/poll data untuk `status --watch`.
+- [x] Implement status snapshot untuk `status` dan stream/poll data untuk `status --watch`. (jobs `JobRun::snapshot`; app polls it in watch mode)
 - [x] Gate: resume melewati chunk/fase selesai dan hanya memproses ulang yang gagal atau belum selesai.
 
 ### `crates/cdc`
@@ -206,15 +206,15 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 
 ### Unit test
 
-- [ ] Config validation untuk schema lengkap, include merge, multi-source, mode, mapping, FK, chunk, dan SQL guard.
+- [x] Config validation untuk schema lengkap, include merge, multi-source, mode, mapping, FK, chunk, dan SQL guard.
 - [x] Dependency graph, topological sort, stage deterministik, cycle detection, dan migration group collapse.
-- [ ] Chunk generation untuk `id_range`, `date_range`, `parent_date_range`, `uuid_hash_range`, dan `custom_sql`.
+- [x] Chunk generation untuk `id_range`, `date_range`, `parent_date_range`, `uuid_hash_range`, dan `custom_sql`.
 - [x] SQL identifier allowlist, quoting, parameter binding, mapping SQL, target load SQL, dan FK join builder.
 - [x] State transition table/chunk job dan progress-rank atau `AtLeast` resume semantics.
 - [x] Scheduler limiter calculation untuk global, independent, per-class table, dan per-class chunk.
 - [x] `.env` parsing dan `connection.yaml` resolution dengan precedence `env -> connection.yaml -> error`.
 - [x] Offline manifest dan copy-format writer/reader.
-- [ ] Progress renderer, status snapshot, masking secret, dan structured log field wajib.
+- [x] Progress renderer, status snapshot, masking secret, dan structured log field wajib.
 - [x] CLI scaffolder `init` idempoten dan destructive guard untuk `cutover`/`rollback`.
 
 ### Integration test
