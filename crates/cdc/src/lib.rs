@@ -889,6 +889,88 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn child_event_with_unmapped_parent_is_held_via_inner_join() -> Result<(), Box<dyn std::error::Error>> {
+        let config = cdc_apply_child_config();
+        // A child event whose parent (id_transaction=99) has no mapping row yet.
+        let events = vec![EventEnvelope {
+            table: "transaction_items".to_string(),
+            kind: EventKind::Insert,
+            source_key: "5".to_string(),
+            payload: serde_json::json!({"id_item": 5, "id_transaction": 99, "qty": 2}),
+            ordering_key: None,
+            source_timestamp: None,
+            source_id: None,
+            mapping_aware: true,
+        }];
+
+        let plan = build_apply_plan(&config, &events)?;
+
+        assert_eq!(plan.table_plans.len(), 1);
+        let upsert = &plan.table_plans[0].upsert_sql;
+        // A required parent FK is INNER JOINed against the parent mapping, so a
+        // child/detail event whose parent is not yet mapped is dropped by the
+        // join (held) instead of being applied with a NULL/incorrect FK. The
+        // event remains in the source stream and applies once the parent maps.
+        assert!(
+            upsert.contains("INNER JOIN \"migration\".\"map_transactions\""),
+            "expected parent mapping to be INNER JOINed, got: {upsert}"
+        );
+        assert!(!upsert.contains("LEFT JOIN \"migration\".\"map_transactions\""));
+        Ok(())
+    }
+
+    fn cdc_apply_child_config() -> MigrationConfig {
+        let mut config = MigrationConfig::default();
+        config.tables.insert(
+            "transaction_items_apply".to_string(),
+            TableConfig {
+                source_table: "transaction_items".to_string(),
+                target_table: "transaction_items_target".to_string(),
+                mode: Some(TableMode::CdcApply),
+                resource_class: "small".to_string(),
+                primary_key: Some(migrator_config::PrimaryKeyConfig {
+                    source: "id_item".to_string(),
+                    target: "id".to_string(),
+                    source_type: None,
+                    target_type: None,
+                    strategy: None,
+                }),
+                mapping: Some(migrator_config::MappingConfig {
+                    table: "migration.map_transaction_items".to_string(),
+                    old_column: "old_id_item".to_string(),
+                    new_column: "new_item_id".to_string(),
+                }),
+                foreign_keys: vec![migrator_config::ForeignKeyConfig {
+                    source_column: "id_transaction".to_string(),
+                    target_column: "transaction_id".to_string(),
+                    mapping_table: "migration.map_transactions".to_string(),
+                    mapping_old_column: "old_id_transaction".to_string(),
+                    mapping_new_column: "new_transaction_id".to_string(),
+                    nullable: false,
+                }],
+                columns: vec![
+                    migrator_config::ColumnConfig {
+                        source: Some("id_item".to_string()),
+                        target: "id".to_string(),
+                        kind: Some(ColumnKind::PrimaryKeyMapping),
+                        target_type: None,
+                        expression: None,
+                    },
+                    migrator_config::ColumnConfig {
+                        source: Some("qty".to_string()),
+                        target: "qty".to_string(),
+                        kind: Some(ColumnKind::Direct),
+                        target_type: None,
+                        expression: None,
+                    },
+                ],
+                ..TableConfig::default()
+            },
+        );
+        config
+    }
+
     fn cdc_apply_config() -> MigrationConfig {
         let mut config = MigrationConfig::default();
         config.tables.insert(

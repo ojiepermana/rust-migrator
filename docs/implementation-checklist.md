@@ -143,10 +143,10 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] Implement mapping completeness untuk mode remap.
 - [x] Implement relation integrity untuk row yang di-remap.
 - [x] Implement orphan atau unmapped FK check untuk child/detail table.
-- [ ] Implement aggregate validation untuk table finansial seperti amount.
+- [x] Implement aggregate validation untuk table finansial seperti amount.
 - [x] Simpan hasil ke `migration.validation_report` atau struktur dengan makna identik.
 - [x] Classify validation failure sebagai blocking table failure, bukan warning.
-- [ ] Pastikan count sama tidak otomatis dianggap cukup bila mapping/FK/agregat gagal.
+- [x] Pastikan count sama tidak otomatis dianggap cukup bila mapping/FK/agregat gagal.
 - [ ] Gate: fixture sehat pass; fixture orphan/unmapped FK gagal dan tersimpan di report.
 
 ### `crates/jobs`
@@ -167,7 +167,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] Implement reader JSONL untuk `cdc --events f.jsonl`.
 - [x] Implement delta apply yang selalu mencari mapping existing sebelum menulis FK target.
 - [x] Untuk insert parent baru, buat mapping via PostgreSQL `uuidv7()` dan conflict-safe.
-- [ ] Untuk child/detail event, tolak atau tahan event bila mapping parent belum ada sesuai kontrak Go.
+- [x] Untuk child/detail event, tolak atau tahan event bila mapping parent belum ada sesuai kontrak Go. (held via required-FK INNER JOIN on the parent mapping)
 - [x] Jadikan delete event anomaly default kecuali explicit allow dikonfigurasi.
 - [x] Implement idempotent replay; event yang sama tidak boleh membuat duplikasi atau remap salah.
 - [x] Gate: replay CDC dua kali menghasilkan target dan mapping yang sama.
