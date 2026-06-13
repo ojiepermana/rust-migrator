@@ -33,7 +33,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] Tambahkan `status --watch` sebagai flag operator untuk live progress.
 - [x] Tanamkan destructive guard di boundary CLI untuk `cutover` dan `rollback`; command harus menolak jalan tanpa `--allow-destructive`.
 - [x] Render error dengan format konsisten dan exit code yang bisa dipakai script operator.
-- [ ] Pastikan secret, DSN, password, dan token tidak pernah tampil di output CLI.
+- [x] Pastikan secret, DSN, password, dan token tidak pernah tampil di output CLI. (error + success output both masked at the CLI boundary; no raw DSN/secret is logged anywhere)
 - [x] Gate: semua command dan flag utama bisa dipanggil lewat smoke test CLI tanpa panic.
 
 ### `crates/app`
@@ -251,7 +251,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] CDC memakai mapping existing dan tidak pernah menulis old id ke FK target.
 - [ ] Offline `export` dan `import` menyelesaikan migrasi dengan hasil validasi yang sama.
 - [ ] `cutover` dan `rollback` transactional, guarded, dan tidak menghapus mapping/staging/audit otomatis.
-- [ ] Log dan output operator tidak membocorkan DSN, password, atau token.
+- [x] Log dan output operator tidak membocorkan DSN, password, atau token. (verified: masking on CLI error + success paths and the progress sink; audit found no raw DSN/secret in any log or print)
 
 ## Tugas pertama yang disarankan
 

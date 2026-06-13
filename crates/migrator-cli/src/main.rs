@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use migrator_app::{load_env_files, resolve_config_path, App, AppCommand, AppContext};
-use migrator_observability::{format_operator_error, init_tracing};
+use migrator_observability::{format_operator_error, init_tracing, mask_secrets};
 
 #[derive(Debug, Parser)]
 #[command(name = "migrator", version, about = "Rust parity scaffold for the migrator")]
@@ -93,9 +93,17 @@ async fn try_main() -> Result<()> {
     let command = cli.command.unwrap_or(Command::Init);
 
     let output = App::default().run(context, command.into()).await?;
-    println!("{output}");
+    println!("{}", render_output(&output));
 
     Ok(())
+}
+
+/// Render command output for the operator, masking any secret a command may have
+/// inadvertently included. Defense-in-depth at the success boundary, mirroring
+/// the masking already applied to the error path, so a DSN, password, or token
+/// can never reach stdout.
+fn render_output(output: &str) -> String {
+    mask_secrets(output)
 }
 
 impl From<Command> for AppCommand {
@@ -166,6 +174,18 @@ mod tests {
                 case
             );
         }
+    }
+
+    #[test]
+    fn render_output_masks_secrets_in_command_output() {
+        let raw = "precheck scaffold: postgres=postgres://user:pass@db/app | token=abc123";
+
+        let rendered = render_output(raw);
+
+        assert!(rendered.contains("postgres://***:***@db/app"));
+        assert!(!rendered.contains("user:pass"));
+        assert!(rendered.contains("token=***"));
+        assert!(!rendered.contains("abc123"));
     }
 
     #[test]
