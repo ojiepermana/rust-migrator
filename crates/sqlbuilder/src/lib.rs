@@ -57,6 +57,14 @@ pub struct MappingTableSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSpec {
+    pub name: String,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappingUpsertSpec {
     pub staging_table: String,
     pub mapping_table: String,
@@ -126,6 +134,44 @@ pub enum SqlBuilderError {
     MissingConflictColumns,
     #[error("expression `{sql}` references {{source}} but source_column is missing")]
     MissingExpressionSource { sql: String },
+    #[error("{context} contains forbidden operator SQL: `{sql}`")]
+    UnsafeOperatorSql { context: &'static str, sql: String },
+}
+
+/// Patterns operator-supplied SQL fragments must never contain.
+///
+/// This mirrors the config-layer guard so the builder is a defense-in-depth
+/// backstop: even a spec constructed directly in code cannot smuggle a statement
+/// terminator, SQL comment, or DDL/DCL verb into a generated query.
+const FORBIDDEN_SQL_PATTERNS: &[&str] = &[
+    ";", "--", "/*", "*/", " drop ", " truncate ", " alter ", " create ", " grant ", " revoke ",
+];
+
+/// Returns `true` when an operator-supplied SQL fragment is free of forbidden patterns.
+#[must_use]
+pub fn is_safe_operator_sql(sql: &str) -> bool {
+    let lowered = sql.to_ascii_lowercase();
+    !FORBIDDEN_SQL_PATTERNS
+        .iter()
+        .any(|pattern| lowered.contains(pattern))
+}
+
+/// Guard an operator-supplied SQL fragment used in `expression`, `source_filter`,
+/// or `custom_sql`.
+///
+/// # Errors
+///
+/// Returns [`SqlBuilderError::UnsafeOperatorSql`] when the fragment contains a
+/// statement terminator, SQL comment, or DDL/DCL verb.
+pub fn guard_operator_sql(context: &'static str, sql: &str) -> Result<(), SqlBuilderError> {
+    if is_safe_operator_sql(sql) {
+        Ok(())
+    } else {
+        Err(SqlBuilderError::UnsafeOperatorSql {
+            context,
+            sql: sql.to_string(),
+        })
+    }
 }
 
 pub fn is_safe_identifier(input: &str) -> bool {
@@ -201,11 +247,13 @@ pub fn build_source_read_sql(spec: &SourceReadSpec) -> Result<String, SqlBuilder
             ));
         }
         SourceReadPredicate::RawSql { sql: predicate_sql } => {
+            guard_operator_sql("custom_sql", predicate_sql)?;
             predicates.push(format!("({predicate_sql})"));
         }
     }
 
     if let Some(source_filter) = &spec.source_filter {
+        guard_operator_sql("source_filter", source_filter)?;
         predicates.push(format!("({source_filter})"));
     }
     if !predicates.is_empty() {
@@ -248,6 +296,42 @@ pub fn build_create_staging_table_sql(spec: &StagingTableSpec) -> Result<String,
         .join(", ");
 
     Ok(format!("CREATE TABLE IF NOT EXISTS {table} ({columns})"))
+}
+
+/// Build a repeatable `CREATE SCHEMA IF NOT EXISTS` statement.
+///
+/// # Errors
+///
+/// Returns [`SqlBuilderError::UnsafeIdentifier`] when `schema` is not a safe identifier.
+pub fn build_create_schema_sql(schema: &str) -> Result<String, SqlBuilderError> {
+    let schema = quote_postgres_identifier(schema)?;
+    Ok(format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
+}
+
+/// Build a repeatable `CREATE [UNIQUE] INDEX IF NOT EXISTS` statement.
+///
+/// # Errors
+///
+/// Returns [`SqlBuilderError::MissingColumns`] when no columns are given, or
+/// [`SqlBuilderError::UnsafeIdentifier`] when any identifier is unsafe.
+pub fn build_create_index_sql(spec: &IndexSpec) -> Result<String, SqlBuilderError> {
+    if spec.columns.is_empty() {
+        return Err(SqlBuilderError::MissingColumns { context: "index" });
+    }
+
+    let name = quote_postgres_identifier(&spec.name)?;
+    let table = quote_postgres_identifier(&spec.table)?;
+    let columns = spec
+        .columns
+        .iter()
+        .map(|column| quote_postgres_identifier(column))
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    let unique = if spec.unique { "UNIQUE " } else { "" };
+
+    Ok(format!(
+        "CREATE {unique}INDEX IF NOT EXISTS {name} ON {table} ({columns})"
+    ))
 }
 
 pub fn build_create_mapping_table_sql(spec: &MappingTableSpec) -> Result<String, SqlBuilderError> {
@@ -364,6 +448,7 @@ fn render_target_insert_select(spec: &LoadIntoTargetSpec) -> Result<RenderedTarg
             } => {
                 let alias = format!("pk_map_{index}");
                 join_clauses.push(build_mapping_join(
+                    MappingJoinKind::Left,
                     &alias,
                     mapping_table,
                     source_column,
@@ -376,10 +461,19 @@ fn render_target_insert_select(spec: &LoadIntoTargetSpec) -> Result<RenderedTarg
                 source_column,
                 mapping_old_column,
                 mapping_new_column,
-                nullable: _,
+                nullable,
             } => {
                 let alias = format!("fk_map_{index}");
+                // A required FK must INNER JOIN so a missing parent mapping drops
+                // the row instead of writing a NULL foreign key; a nullable FK
+                // LEFT JOINs and keeps the row with a NULL reference.
+                let kind = if *nullable {
+                    MappingJoinKind::Left
+                } else {
+                    MappingJoinKind::Inner
+                };
                 join_clauses.push(build_mapping_join(
+                    kind,
                     &alias,
                     mapping_table,
                     source_column,
@@ -453,7 +547,26 @@ fn alias_postgres_column(alias: &str, column: &str) -> Result<String, SqlBuilder
     Ok(format!("{alias}.{}", quote_postgres_identifier(column)?))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MappingJoinKind {
+    /// Keep staging rows even when no mapping row matches (nullable FK / PK).
+    Left,
+    /// Drop staging rows without a mapping row (required FK) so a NULL foreign
+    /// key is never written to the target.
+    Inner,
+}
+
+impl MappingJoinKind {
+    const fn keyword(self) -> &'static str {
+        match self {
+            MappingJoinKind::Left => "LEFT JOIN",
+            MappingJoinKind::Inner => "INNER JOIN",
+        }
+    }
+}
+
 fn build_mapping_join(
+    kind: MappingJoinKind,
     alias: &str,
     mapping_table: &str,
     source_column: &str,
@@ -463,7 +576,8 @@ fn build_mapping_join(
     let mapping_old_column = alias_postgres_column(alias, mapping_old_column)?;
     let source_column = alias_postgres_column("staging", source_column)?;
     Ok(format!(
-        "LEFT JOIN {mapping_table} AS {alias} ON {mapping_old_column} = {source_column}"
+        "{} {mapping_table} AS {alias} ON {mapping_old_column} = {source_column}",
+        kind.keyword()
     ))
 }
 
@@ -471,6 +585,7 @@ fn render_raw_expression(
     sql: &str,
     source_column: Option<&str>,
 ) -> Result<String, SqlBuilderError> {
+    guard_operator_sql("expression", sql)?;
     if sql.contains("{source}") {
         let source_column = source_column.ok_or_else(|| SqlBuilderError::MissingExpressionSource {
             sql: sql.to_string(),
@@ -626,7 +741,7 @@ mod tests {
         assert!(upsert.contains("SELECT DISTINCT staging.\"id_user\", uuidv7()"));
         assert!(load.contains("INSERT INTO \"public\".\"users\" (\"id\", \"email\", \"country_id\", \"amount\")"));
         assert!(load.contains("LEFT JOIN \"migration\".\"map_users\" AS pk_map_0 ON pk_map_0.\"old_id_user\" = staging.\"id_user\""));
-        assert!(load.contains("LEFT JOIN \"migration\".\"map_countries\" AS fk_map_2 ON fk_map_2.\"old_country_id\" = staging.\"country_id_old\""));
+        assert!(load.contains("INNER JOIN \"migration\".\"map_countries\" AS fk_map_2 ON fk_map_2.\"old_country_id\" = staging.\"country_id_old\""));
         assert!(load.contains("ROUND(staging.\"amount_raw\")::integer AS \"amount\""));
         Ok(())
     }
@@ -683,6 +798,141 @@ mod tests {
                 sql: "ROUND({source})::integer".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn nullable_foreign_key_uses_left_join() -> Result<(), Box<dyn std::error::Error>> {
+        let load = build_load_into_target_sql(&LoadIntoTargetSpec {
+            staging_table: "staging.users".to_string(),
+            target_table: "public.users".to_string(),
+            columns: vec![LoadColumnSpec {
+                target_column: "manager_id".to_string(),
+                expression: LoadValueExpression::ForeignKeyMapping {
+                    mapping_table: "migration.map_users".to_string(),
+                    source_column: "manager_old_id".to_string(),
+                    mapping_old_column: "old_id_user".to_string(),
+                    mapping_new_column: "new_user_id".to_string(),
+                    nullable: true,
+                },
+            }],
+        })?;
+
+        assert!(load.contains("LEFT JOIN \"migration\".\"map_users\" AS fk_map_0"));
+        assert!(!load.contains("INNER JOIN"));
+        Ok(())
+    }
+
+    #[test]
+    fn required_foreign_key_uses_inner_join() -> Result<(), Box<dyn std::error::Error>> {
+        let load = build_load_into_target_sql(&LoadIntoTargetSpec {
+            staging_table: "staging.orders".to_string(),
+            target_table: "public.orders".to_string(),
+            columns: vec![LoadColumnSpec {
+                target_column: "customer_id".to_string(),
+                expression: LoadValueExpression::ForeignKeyMapping {
+                    mapping_table: "migration.map_customers".to_string(),
+                    source_column: "customer_old_id".to_string(),
+                    mapping_old_column: "old_id_customer".to_string(),
+                    mapping_new_column: "new_customer_id".to_string(),
+                    nullable: false,
+                },
+            }],
+        })?;
+
+        assert!(load.contains("INNER JOIN \"migration\".\"map_customers\" AS fk_map_0"));
+        assert!(!load.contains("LEFT JOIN"));
+        Ok(())
+    }
+
+    #[test]
+    fn builds_repeatable_schema_and_index_ddl() -> Result<(), Box<dyn std::error::Error>> {
+        let schema = build_create_schema_sql("migration")?;
+        let index = build_create_index_sql(&IndexSpec {
+            name: "ix_map_users_new".to_string(),
+            table: "migration.map_users".to_string(),
+            columns: vec!["new_user_id".to_string()],
+            unique: true,
+        })?;
+        let multi = build_create_index_sql(&IndexSpec {
+            name: "ix_orders_customer".to_string(),
+            table: "public.orders".to_string(),
+            columns: vec!["customer_id".to_string(), "created_at".to_string()],
+            unique: false,
+        })?;
+
+        assert_eq!(schema, "CREATE SCHEMA IF NOT EXISTS \"migration\"");
+        assert_eq!(
+            index,
+            "CREATE UNIQUE INDEX IF NOT EXISTS \"ix_map_users_new\" ON \"migration\".\"map_users\" (\"new_user_id\")"
+        );
+        assert_eq!(
+            multi,
+            "CREATE INDEX IF NOT EXISTS \"ix_orders_customer\" ON \"public\".\"orders\" (\"customer_id\", \"created_at\")"
+        );
+        assert!(build_create_index_sql(&IndexSpec {
+            name: "ix".to_string(),
+            table: "t".to_string(),
+            columns: Vec::new(),
+            unique: false,
+        })
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn guards_operator_supplied_sql_fragments() {
+        assert!(is_safe_operator_sql("amount > 0 AND status = 'ok'"));
+        assert!(!is_safe_operator_sql("1=1; DROP TABLE users"));
+        assert!(!is_safe_operator_sql("1=1 -- comment"));
+        assert!(!is_safe_operator_sql("x = 1 /* hidden */"));
+
+        // source_filter is guarded inside the source read builder.
+        let filter_err = build_source_read_sql(&SourceReadSpec {
+            source_table: "users".to_string(),
+            projection: vec!["id".to_string()],
+            source_filter: Some("1=1; DROP TABLE users".to_string()),
+            predicate: SourceReadPredicate::FullTable,
+            order_by: Vec::new(),
+        })
+        .expect_err("dangerous source_filter must be rejected");
+        assert!(matches!(
+            filter_err,
+            SqlBuilderError::UnsafeOperatorSql { context: "source_filter", .. }
+        ));
+
+        // custom_sql (RawSql predicate) is guarded too.
+        let custom_err = build_source_read_sql(&SourceReadSpec {
+            source_table: "users".to_string(),
+            projection: vec!["id".to_string()],
+            source_filter: None,
+            predicate: SourceReadPredicate::RawSql {
+                sql: "id IN (SELECT id FROM t); DELETE FROM t".to_string(),
+            },
+            order_by: Vec::new(),
+        })
+        .expect_err("dangerous custom_sql must be rejected");
+        assert!(matches!(
+            custom_err,
+            SqlBuilderError::UnsafeOperatorSql { context: "custom_sql", .. }
+        ));
+
+        // expression is guarded inside the target load builder.
+        let expr_err = build_load_into_target_sql(&LoadIntoTargetSpec {
+            staging_table: "staging.users".to_string(),
+            target_table: "public.users".to_string(),
+            columns: vec![LoadColumnSpec {
+                target_column: "x".to_string(),
+                expression: LoadValueExpression::RawExpression {
+                    sql: "1; DROP TABLE users".to_string(),
+                    source_column: None,
+                },
+            }],
+        })
+        .expect_err("dangerous expression must be rejected");
+        assert!(matches!(
+            expr_err,
+            SqlBuilderError::UnsafeOperatorSql { context: "expression", .. }
+        ));
     }
 
     #[test]

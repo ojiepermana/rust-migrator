@@ -120,7 +120,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] Implement mapping SQL: `INSERT ... SELECT uuidv7() ... ON CONFLICT DO NOTHING`.
 - [x] Pastikan UUID selalu dibuat PostgreSQL via `uuidv7()`, bukan di Rust.
 - [x] Implement final load dengan `INSERT INTO target SELECT ... JOIN mapping`, bukan row-by-row Rust.
-- [ ] Implement join parent mapping untuk FK nullable dan wajib dengan `LEFT JOIN` atau `INNER JOIN` sesuai konfigurasi.
+- [x] Implement join parent mapping untuk FK nullable dan wajib dengan `LEFT JOIN` atau `INNER JOIN` sesuai konfigurasi.
 - [ ] Implement idempotency guard di target load agar rerun tidak duplikasi row.
 - [ ] Implement constraint hooks dan `ANALYZE` setelah table selesai.
 - [ ] Gate: retry mapping dan target load memakai mapping existing pada database target yang sama.
@@ -130,12 +130,12 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] Implement allowlist identifier untuk schema, table, column, alias, constraint, dan mapping object.
 - [x] Implement quote identifier PostgreSQL dan MySQL secara eksplisit setelah validasi.
 - [x] Pastikan semua values memakai parameter binding; builder tidak menyisipkan literal value mentah.
-- [ ] Implement builder DDL repeatable: schema/table/index `IF NOT EXISTS` bila relevan.
+- [x] Implement builder DDL repeatable: schema/table/index `IF NOT EXISTS` bila relevan.
 - [x] Implement builder mapping `old_id -> new_uuid` dengan `uuidv7()` dan `ON CONFLICT DO NOTHING`.
 - [x] Implement builder target load dari staging plus mapping join.
-- [ ] Implement join builder untuk FK parent, nullable FK, composite source columns bila config mendukung, dan detail table.
-- [ ] Implement guard operator-supplied SQL untuk `expression`, `source_filter`, dan `custom_sql`.
-- [ ] Gate: unit test identifier quoting, SQL guard, mapping SQL, FK join SQL, dan target load SQL.
+- [x] Implement join builder untuk FK parent, nullable FK, composite source columns bila config mendukung, dan detail table. (nullable->LEFT/required->INNER JOIN; composite source columns N/A until config models multi-column FKs)
+- [x] Implement guard operator-supplied SQL untuk `expression`, `source_filter`, dan `custom_sql`.
+- [x] Gate: unit test identifier quoting, SQL guard, mapping SQL, FK join SQL, dan target load SQL.
 
 ### `crates/validator`
 
