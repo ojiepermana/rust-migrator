@@ -198,7 +198,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] Runtime Rust hanya orkestrasi; transform besar tetap set-based SQL di PostgreSQL.
 - [ ] Semua proses besar chunked, deterministik, retry-safe, dan resumable.
 - [x] Tidak ada daftar table/kolom hardcoded di kode Rust; seluruh behavior tetap config-driven.
-- [ ] Secret hanya berasal dari env atau `connection.yaml` lokal yang di-gitignore.
+- [x] Secret hanya berasal dari env atau `connection.yaml` lokal yang di-gitignore. (`.gitignore` now excludes `.env*` and `connection.yaml`; main config carries no secrets)
 - [x] Large/huge table tidak boleh insert row-by-row dan tidak boleh full-table load tanpa chunk.
 - [ ] Mapping, staging, dan audit table tidak dihapus otomatis setelah cutover atau rollback.
 
@@ -229,7 +229,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [ ] Rerun `prepare`, `run`, `resume`, `validate`, `import`, dan `cdc` tetap idempoten.
 - [x] CDC replay dua kali memakai mapping existing dan tidak memasukkan old id ke FK target.
 - [ ] Offline `export`/`import` menghasilkan validation report yang sama dengan online run.
-- [ ] `cutover` dan `rollback` menolak jalan tanpa `--allow-destructive`.
+- [x] `cutover` dan `rollback` menolak jalan tanpa `--allow-destructive`. (app tests `cutover_requires_destructive_opt_in` / `rollback_requires_destructive_opt_in`)
 
 ### Parity rehearsal
 
