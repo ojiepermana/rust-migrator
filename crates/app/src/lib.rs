@@ -947,7 +947,7 @@ mod tests {
     #[tokio::test]
     async fn status_watch_polls_until_run_finishes() -> Result<()> {
             let _guard = lock_env();
-            env::set_var(STATUS_WATCH_INTERVAL_MS_ENV, "1");
+            env::set_var(STATUS_WATCH_INTERVAL_MS_ENV, "5");
             env::set_var(STATUS_WATCH_MAX_POLLS_ENV, "1000");
 
             let app = App;
@@ -962,17 +962,26 @@ mod tests {
 
             app.run(context.clone(), AppCommand::Prepare).await?;
 
+            // Run the migration as a cooperatively-scheduled task on this same
+            // current-thread runtime instead of racing a wall-clock sleep on an
+            // OS thread. The watch loop performs its first (poll=0) status read
+            // synchronously before it ever awaits, so it always observes the
+            // prepared (resumable) state first. It then yields at its poll
+            // interval, which lets this task run; the engine is synchronous, so
+            // it finishes the migration without yielding back, and the next poll
+            // observes the done state. Ordering is guaranteed by cooperative
+            // scheduling rather than timing, so the test is deterministic even
+            // under heavy parallel load.
             let watch_context = context.clone();
             let watch_config = loaded.config.clone();
             let watch_plan = plan.clone();
-            let runner = std::thread::spawn(move || -> Result<()> {
-                std::thread::sleep(Duration::from_millis(25));
+            let migration = tokio::spawn(async move {
                 migration_engine(&watch_context, &watch_config)?.run(&watch_config, &watch_plan)?;
-                Ok(())
+                Ok::<(), anyhow::Error>(())
             });
 
             let output = app.run(context.clone(), AppCommand::Status { watch: true }).await?;
-            runner.join().expect("runner thread should not panic")?;
+            migration.await.expect("migration task should not panic")?;
 
             assert!(output.contains("status-watch: poll=0"));
             assert!(output.matches("status-watch: poll=").count() >= 2, "{output}");
