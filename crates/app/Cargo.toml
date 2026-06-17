@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+chrono = { workspace = true, features = ["clock"] }
 migrator-cdc = { path = "../cdc" }
 migrator-config = { path = "../config" }
 migrator-engine = { path = "../migrator" }

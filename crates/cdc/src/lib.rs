@@ -883,7 +883,7 @@ mod tests {
         assert_eq!(plan.table_plans[0].conflict_columns, vec!["id"]);
         assert_eq!(plan.table_plans[0].upsert_operations.len(), 1);
         assert!(plan.table_plans[0].delete_operations.is_empty());
-        assert!(plan.table_plans[0].ensure_staging_sql.contains("CREATE TABLE IF NOT EXISTS \"staging\".\"users_target\""));
+        assert!(plan.table_plans[0].ensure_staging_sql.contains("CREATE UNLOGGED TABLE IF NOT EXISTS \"staging\".\"users_target\""));
         assert!(plan.table_plans[0].mapping_upsert_sql.as_ref().is_some_and(|sql| sql.contains("uuidv7()")));
         assert!(plan.table_plans[0].upsert_sql.contains("ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\""));
         Ok(())

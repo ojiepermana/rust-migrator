@@ -1508,9 +1508,14 @@ fn bootstrap_operation_sql(
     operation: &BootstrapOperation,
 ) -> Result<String, EngineError> {
     match operation {
-        BootstrapOperation::EnsureInternalSchema { schema } => {
+        BootstrapOperation::EnsureInternalSchema { schema }
+        | BootstrapOperation::EnsureStagingSchema { schema } => {
             Ok(format!("CREATE SCHEMA IF NOT EXISTS {}", quote_postgres_identifier(schema)?))
         }
+        BootstrapOperation::EnsureMappingRegistry => Ok(format!(
+            "CREATE TABLE IF NOT EXISTS {} (logical_table TEXT PRIMARY KEY, mapping_table TEXT NOT NULL, old_key_column TEXT NOT NULL, new_key_column TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', row_count BIGINT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), validated_at TIMESTAMPTZ)",
+            quote_postgres_identifier(&format!("{}.mapping_registry", bootstrap.mapping_schema))?
+        )),
         BootstrapOperation::EnsureCheckpointTables => Ok(format!(
             "CREATE TABLE IF NOT EXISTS {} (project TEXT NOT NULL, table_name TEXT NOT NULL, chunk_key TEXT NOT NULL, status TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (project, table_name, chunk_key))",
             quote_postgres_identifier(&bootstrap.checkpoint_table)?
@@ -1518,6 +1523,10 @@ fn bootstrap_operation_sql(
         BootstrapOperation::EnsureValidationReport => Ok(format!(
             "CREATE TABLE IF NOT EXISTS {} (project TEXT NOT NULL, table_name TEXT NOT NULL, check_name TEXT NOT NULL, status TEXT NOT NULL, detail TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now())",
             quote_postgres_identifier(&bootstrap.validation_report_table)?
+        )),
+        BootstrapOperation::EnsureRunLog => Ok(format!(
+            "CREATE TABLE IF NOT EXISTS {} (run_id TEXT PRIMARY KEY, command TEXT NOT NULL, project TEXT, started_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ, status TEXT NOT NULL DEFAULT 'running', detail TEXT)",
+            quote_postgres_identifier(&format!("{}.run_log", bootstrap.mapping_schema))?
         )),
     }
 }

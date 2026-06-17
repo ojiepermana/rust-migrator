@@ -293,6 +293,24 @@ pub enum ConfigError {
     DuplicateIncludeEntry { kind: &'static str, name: String },
     #[error("validation error at {path}: {message}")]
     Validation { path: String, message: String },
+    #[error("config invalid ({} problems):\n  - {}", .problems.len(), .problems.join("\n  - "))]
+    Invalid { problems: Vec<String> },
+}
+
+/// Render a single validation problem as `path: message` so each line points
+/// the operator straight at the offending field.
+fn problem_text(error: &ConfigError) -> String {
+    match error {
+        ConfigError::Validation { path, message } => format!("{path}: {message}"),
+        other => other.to_string(),
+    }
+}
+
+/// Accumulate a sub-validator's error (if any) into the problem list.
+fn record_problem(problems: &mut Vec<String>, result: Result<(), ConfigError>) {
+    if let Err(error) = result {
+        problems.push(problem_text(&error));
+    }
 }
 
 /// Load, merge includes, and validate a migration config from disk.
@@ -392,98 +410,93 @@ impl MigrationConfig {
     /// Returns [`ConfigError::Validation`] when a required field is missing or a
     /// cross-field contract is violated.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let project = self.project.as_ref().ok_or_else(|| validation("project", "project block is required"))?;
-        require_non_empty("project.name", &project.name)?;
+        // Aggregate every problem in one pass and report them together so
+        // operators fix all issues at once instead of one reload at a time.
+        let mut problems: Vec<String> = Vec::new();
 
-        let runtime = self.runtime.as_ref().ok_or_else(|| validation("runtime", "runtime block is required"))?;
-        let max_parallel_tables = runtime
-            .max_parallel_tables
-            .ok_or_else(|| validation("runtime.max_parallel_tables", "is required"))?;
-        if max_parallel_tables == 0 {
-            return Err(validation("runtime.max_parallel_tables", "must be greater than zero"));
-        }
-        if runtime.max_parallel_independent_tables.unwrap_or(0) < -1 {
-            return Err(validation(
-                "runtime.max_parallel_independent_tables",
-                "must be greater than or equal to -1",
-            ));
+        match self.project.as_ref() {
+            Some(project) => record_problem(&mut problems, require_non_empty("project.name", &project.name)),
+            None => problems.push("project: project block is required".to_string()),
         }
 
-        let postgres = self
-            .postgres
-            .as_ref()
-            .ok_or_else(|| validation("postgres", "postgres block is required"))?;
-        if is_blank(postgres.dsn_env.as_deref()) {
-            return Err(validation("postgres.dsn_env", "is required"));
+        match self.runtime.as_ref() {
+            Some(runtime) => {
+                match runtime.max_parallel_tables {
+                    None => problems.push("runtime.max_parallel_tables: is required".to_string()),
+                    Some(0) => problems.push("runtime.max_parallel_tables: must be greater than zero".to_string()),
+                    Some(_) => {}
+                }
+                if runtime.max_parallel_independent_tables.unwrap_or(0) < -1 {
+                    problems.push(
+                        "runtime.max_parallel_independent_tables: must be greater than or equal to -1".to_string(),
+                    );
+                }
+            }
+            None => problems.push("runtime: runtime block is required".to_string()),
+        }
+
+        match self.postgres.as_ref() {
+            None => problems.push("postgres: postgres block is required".to_string()),
+            Some(postgres) if is_blank(postgres.dsn_env.as_deref()) => {
+                problems.push("postgres.dsn_env: is required".to_string());
+            }
+            Some(_) => {}
         }
 
         let resolved_sources = self.resolved_mysql_sources();
         if resolved_sources.is_empty() {
-            return Err(validation(
-                "mysql",
-                "at least one mysql source is required via mysql or mysql_sources",
-            ));
+            problems.push("mysql: at least one mysql source is required via mysql or mysql_sources".to_string());
         }
         if self.mysql.is_some() && self.mysql_sources.contains_key(DEFAULT_MYSQL_SOURCE_NAME) {
-            return Err(validation(
-                "mysql_sources.default",
-                "cannot be defined while the mysql block is present",
-            ));
+            problems.push("mysql_sources.default: cannot be defined while the mysql block is present".to_string());
         }
         for (name, source) in &resolved_sources {
-            require_identifier("mysql_sources", name)?;
+            record_problem(&mut problems, require_identifier("mysql_sources", name));
             if is_blank(source.dsn_env.as_deref()) {
-                return Err(validation(
-                    format!("mysql_sources.{name}.dsn_env"),
-                    "is required",
-                ));
+                problems.push(format!("mysql_sources.{name}.dsn_env: is required"));
             }
         }
 
         if self.resource_classes.is_empty() {
-            return Err(validation("resource_classes", "at least one resource class is required"));
+            problems.push("resource_classes: at least one resource class is required".to_string());
         }
         for (name, class) in &self.resource_classes {
-            require_identifier("resource_classes", name)?;
+            record_problem(&mut problems, require_identifier("resource_classes", name));
             if matches!(class.max_parallel_tables, Some(0) | None) {
-                return Err(validation(
-                    format!("resource_classes.{name}.max_parallel_tables"),
-                    "must be greater than zero",
-                ));
+                problems.push(format!("resource_classes.{name}.max_parallel_tables: must be greater than zero"));
             }
             if matches!(class.max_parallel_chunks, Some(0) | None) {
-                return Err(validation(
-                    format!("resource_classes.{name}.max_parallel_chunks"),
-                    "must be greater than zero",
-                ));
+                problems.push(format!("resource_classes.{name}.max_parallel_chunks: must be greater than zero"));
             }
         }
 
         if self.tables.is_empty() {
-            return Err(validation("tables", "at least one table is required"));
+            problems.push("tables: at least one table is required".to_string());
         }
         for (table_name, table) in &self.tables {
-            self.validate_table(table_name, table)?;
+            record_problem(&mut problems, self.validate_table(table_name, table));
         }
         for (group_name, group) in &self.migration_groups {
-            require_identifier("migration_groups", group_name)?;
+            record_problem(&mut problems, require_identifier("migration_groups", group_name));
             if group.strategy.is_none() {
-                return Err(validation(format!("migration_groups.{group_name}.strategy"), "strategy is required"));
+                problems.push(format!("migration_groups.{group_name}.strategy: strategy is required"));
             }
             if group.tables.is_empty() {
-                return Err(validation(format!("migration_groups.{group_name}.tables"), "at least one table is required"));
+                problems.push(format!("migration_groups.{group_name}.tables: at least one table is required"));
             }
             for table in &group.tables {
                 if !self.tables.contains_key(table) {
-                    return Err(validation(
-                        format!("migration_groups.{group_name}.tables"),
-                        format!("unknown table `{table}`"),
-                    ));
+                    problems.push(format!("migration_groups.{group_name}.tables: unknown table `{table}`"));
                 }
             }
         }
 
-        Ok(())
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            problems.sort();
+            Err(ConfigError::Invalid { problems })
+        }
     }
 
     /// Apply default schemas and source resolution after loading or after
@@ -1257,6 +1270,103 @@ tables:
         let error = load_config_str(yaml).expect_err("large table without chunk must fail");
 
         assert!(error.to_string().contains("chunk config is required"));
+    }
+
+    #[test]
+    fn validates_resource_class_limits_and_references() {
+        // A resource class must declare clear table/chunk limits (> 0).
+        let zero_limit = r#"
+project: { name: demo }
+runtime: { max_parallel_tables: 1 }
+mysql: { dsn_env: MYSQL_DSN }
+postgres: { dsn_env: POSTGRES_DSN }
+resource_classes:
+  small: { max_parallel_tables: 0, max_parallel_chunks: 1 }
+tables:
+  events:
+    source_table: events
+    target_table: events
+    mysql_source: default
+    mode: direct_copy
+    resource_class: small
+    columns: [{ source: id, target: id, kind: direct }]
+"#;
+        let error = load_config_str(zero_limit).expect_err("zero table limit must fail");
+        assert!(error.to_string().contains("resource_classes.small.max_parallel_tables"));
+
+        // A table must reference a defined resource class.
+        let unknown = r#"
+project: { name: demo }
+runtime: { max_parallel_tables: 1 }
+mysql: { dsn_env: MYSQL_DSN }
+postgres: { dsn_env: POSTGRES_DSN }
+resource_classes:
+  small: { max_parallel_tables: 1, max_parallel_chunks: 1 }
+tables:
+  events:
+    source_table: events
+    target_table: events
+    mysql_source: default
+    mode: direct_copy
+    resource_class: gigantic
+    columns: [{ source: id, target: id, kind: direct }]
+"#;
+        let error = load_config_str(unknown).expect_err("unknown resource class must fail");
+        assert!(error.to_string().contains("unknown resource class"));
+    }
+
+    #[test]
+    fn aggregates_all_validation_problems_like_go() {
+        // Several independent problems must be reported together in one pass,
+        // framed as a `config invalid (N problems)` report.
+        let yaml = r#"
+project: { name: "" }
+runtime: { max_parallel_tables: 0 }
+postgres: { dsn_env: "" }
+"#;
+        let error = load_config_str(yaml).expect_err("invalid config must fail");
+        let text = error.to_string();
+        assert!(text.starts_with("config invalid ("), "got: {text}");
+        assert!(text.contains("project.name"), "got: {text}");
+        assert!(text.contains("runtime.max_parallel_tables"), "got: {text}");
+        assert!(text.contains("postgres.dsn_env"), "got: {text}");
+        assert!(text.contains("at least one mysql source"), "got: {text}");
+        assert!(text.contains("resource_classes"), "got: {text}");
+        assert!(text.contains("tables"), "got: {text}");
+    }
+
+    #[test]
+    fn loads_conventional_resource_classes_with_limits() -> Result<(), ConfigError> {
+        // The conventional small/medium/large/huge classes load with clear
+        // per-class table/chunk limits. Classes are fully config-driven, not a
+        // hardcoded required set.
+        let yaml = r#"
+project: { name: demo }
+runtime: { max_parallel_tables: 4 }
+mysql: { dsn_env: MYSQL_DSN }
+postgres: { dsn_env: POSTGRES_DSN }
+resource_classes:
+  small:  { max_parallel_tables: 8, max_parallel_chunks: 1 }
+  medium: { max_parallel_tables: 4, max_parallel_chunks: 2 }
+  large:  { max_parallel_tables: 2, max_parallel_chunks: 4 }
+  huge:   { max_parallel_tables: 1, max_parallel_chunks: 8 }
+tables:
+  big:
+    source_table: big
+    target_table: big
+    mysql_source: default
+    mode: direct_copy
+    resource_class: huge
+    chunk: { type: id_range, column: id, size: 100000 }
+    columns: [{ source: id, target: id, kind: direct }]
+"#;
+        let config = load_config_str(yaml)?;
+        assert_eq!(config.resource_classes.len(), 4);
+        assert_eq!(
+            config.resource_classes.get("huge").and_then(|class| class.max_parallel_chunks),
+            Some(8)
+        );
+        Ok(())
     }
 
         #[test]

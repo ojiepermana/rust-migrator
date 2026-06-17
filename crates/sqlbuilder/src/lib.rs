@@ -79,11 +79,15 @@ pub struct CopyIntoStagingSpec {
     pub columns: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LoadIntoTargetSpec {
     pub staging_table: String,
     pub target_table: String,
     pub columns: Vec<LoadColumnSpec>,
+    /// Target columns that make a re-run idempotent. When non-empty the final
+    /// insert appends `ON CONFLICT (..) DO NOTHING` so loading the same chunk
+    /// twice never duplicates target rows.
+    pub conflict_columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +96,17 @@ pub struct UpsertIntoTargetSpec {
     pub target_table: String,
     pub columns: Vec<LoadColumnSpec>,
     pub conflict_columns: Vec<String>,
+}
+
+/// Inputs for a deferred foreign-key constraint hook (`ADD CONSTRAINT .. NOT
+/// VALID`, later `VALIDATE CONSTRAINT`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyConstraintSpec {
+    pub table: String,
+    pub constraint: String,
+    pub column: String,
+    pub referenced_table: String,
+    pub referenced_column: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,7 +310,10 @@ pub fn build_create_staging_table_sql(spec: &StagingTableSpec) -> Result<String,
         .collect::<Result<Vec<_>, SqlBuilderError>>()?
         .join(", ");
 
-    Ok(format!("CREATE TABLE IF NOT EXISTS {table} ({columns})"))
+    // Staging is UNLOGGED: it is rebuilt per chunk and never the source of
+    // truth, so skipping WAL makes bulk COPY loads faster. The mapping table,
+    // by contrast, stays LOGGED.
+    Ok(format!("CREATE UNLOGGED TABLE IF NOT EXISTS {table} ({columns})"))
 }
 
 /// Build a repeatable `CREATE SCHEMA IF NOT EXISTS` statement.
@@ -344,6 +362,28 @@ pub fn build_create_mapping_table_sql(spec: &MappingTableSpec) -> Result<String,
     ))
 }
 
+/// Constraint hook: add a foreign key as `NOT VALID` so existing rows are not
+/// scanned during load, then validate it later in a separate step. All
+/// identifiers are validated.
+pub fn build_add_foreign_key_not_valid_sql(spec: &ForeignKeyConstraintSpec) -> Result<String, SqlBuilderError> {
+    let table = quote_postgres_identifier(&spec.table)?;
+    let constraint = quote_postgres_identifier(&spec.constraint)?;
+    let column = quote_postgres_identifier(&spec.column)?;
+    let referenced_table = quote_postgres_identifier(&spec.referenced_table)?;
+    let referenced_column = quote_postgres_identifier(&spec.referenced_column)?;
+
+    Ok(format!(
+        "ALTER TABLE {table} ADD CONSTRAINT {constraint} FOREIGN KEY ({column}) REFERENCES {referenced_table} ({referenced_column}) NOT VALID"
+    ))
+}
+
+/// Constraint hook: validate a previously `NOT VALID` constraint.
+pub fn build_validate_constraint_sql(table: &str, constraint: &str) -> Result<String, SqlBuilderError> {
+    let table = quote_postgres_identifier(table)?;
+    let constraint = quote_postgres_identifier(constraint)?;
+    Ok(format!("ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"))
+}
+
 pub fn build_mapping_upsert_sql(spec: &MappingUpsertSpec) -> Result<String, SqlBuilderError> {
     let mapping_table = quote_postgres_identifier(&spec.mapping_table)?;
     let staging_table = quote_postgres_identifier(&spec.staging_table)?;
@@ -380,7 +420,21 @@ pub fn build_copy_into_staging_sql(spec: &CopyIntoStagingSpec) -> Result<String,
 pub fn build_load_into_target_sql(spec: &LoadIntoTargetSpec) -> Result<String, SqlBuilderError> {
     let rendered = render_target_insert_select(spec)?;
 
-    Ok(rendered.sql)
+    if spec.conflict_columns.is_empty() {
+        return Ok(rendered.sql);
+    }
+
+    let conflict_columns = spec
+        .conflict_columns
+        .iter()
+        .map(|column| quote_postgres_identifier(column))
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+
+    Ok(format!(
+        "{} ON CONFLICT ({conflict_columns}) DO NOTHING",
+        rendered.sql
+    ))
 }
 
 pub fn build_upsert_into_target_sql(spec: &UpsertIntoTargetSpec) -> Result<String, SqlBuilderError> {
@@ -392,6 +446,7 @@ pub fn build_upsert_into_target_sql(spec: &UpsertIntoTargetSpec) -> Result<Strin
         staging_table: spec.staging_table.clone(),
         target_table: spec.target_table.clone(),
         columns: spec.columns.clone(),
+        conflict_columns: Vec::new(),
     })?;
     let conflict_columns = spec
         .conflict_columns
@@ -683,9 +738,37 @@ mod tests {
             columns: vec!["id_user".to_string(), "email".to_string()],
         })?;
 
-        assert_eq!(staging, "CREATE TABLE IF NOT EXISTS \"staging\".\"users\" (\"id_user\" UUID, \"email\" TEXT)");
+        // Staging is UNLOGGED (rebuilt per chunk); the mapping table stays
+        // LOGGED because it is the persistent source of truth (L117/L118).
+        assert_eq!(staging, "CREATE UNLOGGED TABLE IF NOT EXISTS \"staging\".\"users\" (\"id_user\" UUID, \"email\" TEXT)");
         assert_eq!(mapping, "CREATE TABLE IF NOT EXISTS \"migration\".\"map_users\" (\"old_id_user\" TEXT PRIMARY KEY, \"new_user_id\" UUID NOT NULL UNIQUE)");
+        assert!(!mapping.contains("UNLOGGED"), "mapping table must be LOGGED");
         assert_eq!(copy, "COPY \"staging\".\"users\" (\"id_user\", \"email\") FROM STDIN WITH (FORMAT text)");
+        Ok(())
+    }
+
+    #[test]
+    fn builds_constraint_hooks() -> Result<(), Box<dyn std::error::Error>> {
+        let add = build_add_foreign_key_not_valid_sql(&ForeignKeyConstraintSpec {
+            table: "public.transactions".to_string(),
+            constraint: "fk_transactions_user".to_string(),
+            column: "user_id".to_string(),
+            referenced_table: "public.users".to_string(),
+            referenced_column: "id".to_string(),
+        })?;
+        assert_eq!(
+            add,
+            "ALTER TABLE \"public\".\"transactions\" ADD CONSTRAINT \"fk_transactions_user\" FOREIGN KEY (\"user_id\") REFERENCES \"public\".\"users\" (\"id\") NOT VALID"
+        );
+
+        let validate = build_validate_constraint_sql("public.transactions", "fk_transactions_user")?;
+        assert_eq!(
+            validate,
+            "ALTER TABLE \"public\".\"transactions\" VALIDATE CONSTRAINT \"fk_transactions_user\""
+        );
+
+        // Identifiers are validated.
+        assert!(build_validate_constraint_sql("public.transactions", "fk; DROP TABLE x").is_err());
         Ok(())
     }
 
@@ -735,6 +818,7 @@ mod tests {
                     },
                 },
             ],
+            conflict_columns: vec!["id".to_string()],
         })?;
 
         assert!(upsert.contains("INSERT INTO \"migration\".\"map_users\""));
@@ -743,6 +827,8 @@ mod tests {
         assert!(load.contains("LEFT JOIN \"migration\".\"map_users\" AS pk_map_0 ON pk_map_0.\"old_id_user\" = staging.\"id_user\""));
         assert!(load.contains("INNER JOIN \"migration\".\"map_countries\" AS fk_map_2 ON fk_map_2.\"old_country_id\" = staging.\"country_id_old\""));
         assert!(load.contains("ROUND(staging.\"amount_raw\")::integer AS \"amount\""));
+        // Idempotency guard: re-running a chunk must not duplicate rows.
+        assert!(load.ends_with("ON CONFLICT (\"id\") DO NOTHING"));
         Ok(())
     }
 
@@ -789,6 +875,7 @@ mod tests {
                     source_column: None,
                 },
             }],
+            ..Default::default()
         })
         .expect_err("missing source_column should fail");
 
@@ -815,6 +902,7 @@ mod tests {
                     nullable: true,
                 },
             }],
+            ..Default::default()
         })?;
 
         assert!(load.contains("LEFT JOIN \"migration\".\"map_users\" AS fk_map_0"));
@@ -837,6 +925,7 @@ mod tests {
                     nullable: false,
                 },
             }],
+            ..Default::default()
         })?;
 
         assert!(load.contains("INNER JOIN \"migration\".\"map_customers\" AS fk_map_0"));
@@ -927,6 +1016,7 @@ mod tests {
                     source_column: None,
                 },
             }],
+            ..Default::default()
         })
         .expect_err("dangerous expression must be rejected");
         assert!(matches!(

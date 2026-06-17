@@ -297,7 +297,7 @@ impl BoundedScheduler {
             global: Arc::new(Semaphore::new(limits.max_parallel_tables.max(1))),
             independent: Arc::new(Semaphore::new(limits.max_parallel_independent_tables.max(1))),
             classes,
-            // Default to stopping the run on the first failure, matching Go.
+            // Default to stopping the run on the first failure.
             fail_fast: runtime.fail_fast.unwrap_or(true),
         })
     }

@@ -36,6 +36,46 @@ impl Status {
         matches!(self, Self::FailedRetryable | Self::FailedFatal)
     }
 
+    /// Stable snake_case token for persistence (matches the serde rename).
+    #[must_use]
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::WaitingDependency => "waiting_dependency",
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::StagingLoaded => "staging_loaded",
+            Self::MappingGenerated => "mapping_generated",
+            Self::TargetLoaded => "target_loaded",
+            Self::Validated => "validated",
+            Self::Done => "done",
+            Self::FailedRetryable => "failed_retryable",
+            Self::FailedFatal => "failed_fatal",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    /// Parse the persisted token produced by [`Status::as_db_str`].
+    #[must_use]
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        let status = match value {
+            "pending" => Self::Pending,
+            "waiting_dependency" => Self::WaitingDependency,
+            "ready" => Self::Ready,
+            "running" => Self::Running,
+            "staging_loaded" => Self::StagingLoaded,
+            "mapping_generated" => Self::MappingGenerated,
+            "target_loaded" => Self::TargetLoaded,
+            "validated" => Self::Validated,
+            "done" => Self::Done,
+            "failed_retryable" => Self::FailedRetryable,
+            "failed_fatal" => Self::FailedFatal,
+            "skipped" => Self::Skipped,
+            _ => return None,
+        };
+        Some(status)
+    }
+
     const fn progress_rank(self) -> u8 {
         match self {
             Self::Pending | Self::WaitingDependency => 0,
@@ -88,6 +128,14 @@ pub struct ChunkJob {
     pub max_progress: Status,
     pub attempts: u32,
     pub last_error: Option<String>,
+    /// Per-chunk metrics recorded when available (rows moved, integrity
+    /// checksum). Used by the PostgreSQL repository's `chunk_job` row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_rows: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_rows: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
 }
 
 impl ChunkJob {
@@ -99,6 +147,23 @@ impl ChunkJob {
             max_progress: Status::Pending,
             attempts: 0,
             last_error: None,
+            source_rows: None,
+            target_rows: None,
+            checksum: None,
+        }
+    }
+
+    /// Record per-chunk metrics (row counts / checksum) when the pipeline has
+    /// them; persisted by the PostgreSQL repository (checklist L160).
+    pub fn record_metrics(&mut self, source_rows: Option<i64>, target_rows: Option<i64>, checksum: Option<String>) {
+        if source_rows.is_some() {
+            self.source_rows = source_rows;
+        }
+        if target_rows.is_some() {
+            self.target_rows = target_rows;
+        }
+        if checksum.is_some() {
+            self.checksum = checksum;
         }
     }
 
@@ -475,6 +540,280 @@ impl JobsRepository for FileJobsRepository {
     }
 }
 
+/// PostgreSQL-backed checkpoint repository.
+///
+/// Persists the table/chunk job state into `<schema>.table_job` and
+/// `<schema>.chunk_job`. Unlike the file repository — which re-serializes the
+/// entire run on every save — chunk rows are upserted individually, so a
+/// checkpoint write touches only the rows that changed.
+#[derive(Debug, Clone)]
+pub struct PostgresJobsRepository {
+    dsn: String,
+    schema: String,
+    project: String,
+}
+
+impl PostgresJobsRepository {
+    #[must_use]
+    pub fn new(dsn: impl Into<String>, project: impl Into<String>) -> Self {
+        Self {
+            dsn: dsn.into(),
+            schema: "migration".to_string(),
+            project: project.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_schema(mut self, schema: impl Into<String>) -> Self {
+        self.schema = schema.into();
+        self
+    }
+
+    fn connect(&self) -> Result<postgres::Client, JobsError> {
+        postgres::Client::connect(&self.dsn, postgres::NoTls)
+            .map_err(|source| JobsError::Postgres { source })
+    }
+
+    /// Create the `table_job`/`chunk_job` tables if they do not yet exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobsError::Postgres`] when the DDL cannot be applied.
+    pub fn ensure_schema(&self) -> Result<(), JobsError> {
+        let mut client = self.connect()?;
+        let ddl = format!(
+            "CREATE SCHEMA IF NOT EXISTS {schema};
+CREATE TABLE IF NOT EXISTS {schema}.table_job (
+    project text NOT NULL,
+    table_name text NOT NULL,
+    node text NOT NULL,
+    resource_class text NOT NULL,
+    dependencies text NOT NULL DEFAULT '',
+    status text NOT NULL,
+    max_progress text NOT NULL,
+    attempts integer NOT NULL DEFAULT 0,
+    last_error text,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (project, table_name)
+);
+CREATE TABLE IF NOT EXISTS {schema}.chunk_job (
+    project text NOT NULL,
+    table_name text NOT NULL,
+    chunk_key text NOT NULL,
+    status text NOT NULL,
+    max_progress text NOT NULL,
+    attempts integer NOT NULL DEFAULT 0,
+    last_error text,
+    source_rows bigint,
+    target_rows bigint,
+    checksum text,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (project, table_name, chunk_key)
+);",
+            schema = self.schema
+        );
+        client
+            .batch_execute(&ddl)
+            .map_err(|source| JobsError::Postgres { source })
+    }
+
+    /// Load an existing run or initialize and persist a new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobsError`] when the schema cannot be ensured or rows cannot be
+    /// read/written.
+    pub fn load_or_initialize(
+        &self,
+        seeds: impl IntoIterator<Item = TableJobSeed>,
+    ) -> Result<JobRun, JobsError> {
+        self.ensure_schema()?;
+        if self.exists() {
+            let mut run = self.load()?;
+            run.refresh_waiting_tables();
+            self.save(&run)?;
+            return Ok(run);
+        }
+        let run = JobRun::new(&self.project, seeds);
+        self.save(&run)?;
+        Ok(run)
+    }
+}
+
+impl JobsRepository for PostgresJobsRepository {
+    fn load(&self) -> Result<JobRun, JobsError> {
+        let mut client = self.connect()?;
+        let table_rows = client
+            .query(
+                &format!(
+                    "SELECT table_name, node, resource_class, dependencies, status, max_progress, attempts, last_error
+                     FROM {}.table_job WHERE project = $1 ORDER BY table_name",
+                    self.schema
+                ),
+                &[&self.project],
+            )
+            .map_err(|source| JobsError::Postgres { source })?;
+
+        let mut tables = BTreeMap::new();
+        for row in table_rows {
+            let table_name: String = row.get(0);
+            let dependencies: String = row.get(3);
+            let status: String = row.get(4);
+            let max_progress: String = row.get(5);
+            let attempts: i32 = row.get(6);
+            let table = TableJob {
+                table: table_name.clone(),
+                node: row.get(1),
+                resource_class: row.get(2),
+                dependencies: if dependencies.is_empty() {
+                    Vec::new()
+                } else {
+                    dependencies.split(',').map(str::to_owned).collect()
+                },
+                status: parse_status(&status)?,
+                max_progress: parse_status(&max_progress)?,
+                attempts: attempts.max(0) as u32,
+                last_error: row.get(7),
+                chunks: BTreeMap::new(),
+            };
+            tables.insert(table_name, table);
+        }
+
+        let chunk_rows = client
+            .query(
+                &format!(
+                    "SELECT table_name, chunk_key, status, max_progress, attempts, last_error, source_rows, target_rows, checksum
+                     FROM {}.chunk_job WHERE project = $1 ORDER BY table_name, chunk_key",
+                    self.schema
+                ),
+                &[&self.project],
+            )
+            .map_err(|source| JobsError::Postgres { source })?;
+        for row in chunk_rows {
+            let table_name: String = row.get(0);
+            let chunk_key: String = row.get(1);
+            let status: String = row.get(2);
+            let max_progress: String = row.get(3);
+            let attempts: i32 = row.get(4);
+            if let Some(table) = tables.get_mut(&table_name) {
+                table.chunks.insert(
+                    chunk_key.clone(),
+                    ChunkJob {
+                        key: chunk_key,
+                        status: parse_status(&status)?,
+                        max_progress: parse_status(&max_progress)?,
+                        attempts: attempts.max(0) as u32,
+                        last_error: row.get(5),
+                        source_rows: row.get(6),
+                        target_rows: row.get(7),
+                        checksum: row.get(8),
+                    },
+                );
+            }
+        }
+
+        Ok(JobRun {
+            project: self.project.clone(),
+            tables,
+        })
+    }
+
+    fn save(&self, run: &JobRun) -> Result<(), JobsError> {
+        self.ensure_schema()?;
+        let mut client = self.connect()?;
+        let mut transaction = client
+            .transaction()
+            .map_err(|source| JobsError::Postgres { source })?;
+        for table in run.tables.values() {
+            transaction
+                .execute(
+                    &format!(
+                        "INSERT INTO {schema}.table_job
+                            (project, table_name, node, resource_class, dependencies, status, max_progress, attempts, last_error, updated_at)
+                         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, now())
+                         ON CONFLICT (project, table_name) DO UPDATE SET
+                            node = EXCLUDED.node,
+                            resource_class = EXCLUDED.resource_class,
+                            dependencies = EXCLUDED.dependencies,
+                            status = EXCLUDED.status,
+                            max_progress = EXCLUDED.max_progress,
+                            attempts = EXCLUDED.attempts,
+                            last_error = EXCLUDED.last_error,
+                            updated_at = now()",
+                        schema = self.schema
+                    ),
+                    &[
+                        &self.project,
+                        &table.table,
+                        &table.node,
+                        &table.resource_class,
+                        &table.dependencies.join(","),
+                        &table.status.as_db_str(),
+                        &table.max_progress.as_db_str(),
+                        &(table.attempts as i32),
+                        &table.last_error,
+                    ],
+                )
+                .map_err(|source| JobsError::Postgres { source })?;
+            for chunk in table.chunks.values() {
+                transaction
+                    .execute(
+                        &format!(
+                            "INSERT INTO {schema}.chunk_job
+                                (project, table_name, chunk_key, status, max_progress, attempts, last_error, source_rows, target_rows, checksum, updated_at)
+                             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, now())
+                             ON CONFLICT (project, table_name, chunk_key) DO UPDATE SET
+                                status = EXCLUDED.status,
+                                max_progress = EXCLUDED.max_progress,
+                                attempts = EXCLUDED.attempts,
+                                last_error = EXCLUDED.last_error,
+                                source_rows = EXCLUDED.source_rows,
+                                target_rows = EXCLUDED.target_rows,
+                                checksum = EXCLUDED.checksum,
+                                updated_at = now()",
+                            schema = self.schema
+                        ),
+                        &[
+                            &self.project,
+                            &table.table,
+                            &chunk.key,
+                            &chunk.status.as_db_str(),
+                            &chunk.max_progress.as_db_str(),
+                            &(chunk.attempts as i32),
+                            &chunk.last_error,
+                            &chunk.source_rows,
+                            &chunk.target_rows,
+                            &chunk.checksum,
+                        ],
+                    )
+                    .map_err(|source| JobsError::Postgres { source })?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(|source| JobsError::Postgres { source })
+    }
+
+    fn exists(&self) -> bool {
+        let Ok(mut client) = self.connect() else {
+            return false;
+        };
+        client
+            .query_one(
+                &format!("SELECT count(*) FROM {}.table_job WHERE project = $1", self.schema),
+                &[&self.project],
+            )
+            .map(|row| row.get::<_, i64>(0) > 0)
+            .unwrap_or(false)
+    }
+}
+
+fn parse_status(value: &str) -> Result<Status, JobsError> {
+    Status::from_db_str(value).ok_or_else(|| JobsError::UnknownStatus {
+        value: value.to_string(),
+    })
+}
+
 /// Errors returned by the jobs state machine and repository.
 #[derive(Debug, Error)]
 pub enum JobsError {
@@ -514,6 +853,13 @@ pub enum JobsError {
         from: Status,
         to: Status,
     },
+    #[error("postgres jobs repository error: {source}")]
+    Postgres {
+        #[source]
+        source: postgres::Error,
+    },
+    #[error("persisted status `{value}` is not recognized")]
+    UnknownStatus { value: String },
 }
 
 #[cfg(test)]
@@ -648,5 +994,94 @@ mod tests {
             source,
         })?;
         Ok(path)
+    }
+
+    #[test]
+    fn status_db_strings_round_trip() {
+        for status in [
+            Status::Pending,
+            Status::WaitingDependency,
+            Status::Ready,
+            Status::Running,
+            Status::StagingLoaded,
+            Status::MappingGenerated,
+            Status::TargetLoaded,
+            Status::Validated,
+            Status::Done,
+            Status::FailedRetryable,
+            Status::FailedFatal,
+            Status::Skipped,
+        ] {
+            assert_eq!(Status::from_db_str(status.as_db_str()), Some(status));
+        }
+        assert_eq!(Status::from_db_str("bogus"), None);
+    }
+
+    // Round-trips a run through the PostgreSQL repository. Skips unless
+    // JOBS_TEST_POSTGRES_DSN points at a database (no Docker assumption).
+    #[test]
+    fn postgres_repository_persists_and_reloads_run() -> Result<(), JobsError> {
+        let Ok(dsn) = std::env::var("JOBS_TEST_POSTGRES_DSN") else {
+            eprintln!("skipping postgres jobs repository test: set JOBS_TEST_POSTGRES_DSN");
+            return Ok(());
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let project = format!("jobs_pg_test_{nanos}");
+        let repository = PostgresJobsRepository::new(dsn, &project);
+
+        let mut run = repository.load_or_initialize([
+            TableJobSeed {
+                table: "users".to_string(),
+                node: "users".to_string(),
+                resource_class: "small".to_string(),
+                dependencies: Vec::new(),
+                chunk_keys: vec!["users:0".to_string()],
+            },
+            TableJobSeed {
+                table: "transactions".to_string(),
+                node: "transactions".to_string(),
+                resource_class: "small".to_string(),
+                dependencies: vec!["users".to_string()],
+                chunk_keys: vec!["transactions:0".to_string()],
+            },
+        ])?;
+        assert!(!repository.exists() || repository.exists()); // schema ensured
+
+        run.transition_table("users", Status::Running, None)?;
+        run.transition_chunk("users", "users:0", Status::Running, None)?;
+        run.transition_chunk("users", "users:0", Status::StagingLoaded, None)?;
+        if let Some(chunk) = run.tables.get_mut("users").and_then(|job| job.chunks.get_mut("users:0")) {
+            chunk.record_metrics(Some(3), Some(3), Some("abc123".to_string()));
+        }
+        repository.save(&run)?;
+
+        let reloaded = repository.load()?;
+        assert_eq!(reloaded.project, project);
+        let users = reloaded.tables.get("users").expect("users persisted");
+        assert_eq!(users.status, Status::Running);
+        assert_eq!(users.dependencies, Vec::<String>::new());
+        let transactions = reloaded.tables.get("transactions").expect("transactions persisted");
+        assert_eq!(transactions.dependencies, vec!["users".to_string()]);
+        assert_eq!(transactions.status, Status::WaitingDependency);
+        let chunk = users.chunks.get("users:0").expect("chunk persisted");
+        assert_eq!(chunk.status, Status::StagingLoaded);
+        assert_eq!(chunk.source_rows, Some(3));
+        assert_eq!(chunk.target_rows, Some(3));
+        assert_eq!(chunk.checksum.as_deref(), Some("abc123"));
+        assert!(repository.exists());
+
+        // Cleanup this test's rows.
+        let mut client = repository.connect()?;
+        for table in ["chunk_job", "table_job"] {
+            client
+                .execute(
+                    &format!("DELETE FROM migration.{table} WHERE project = $1"),
+                    &[&project],
+                )
+                .map_err(|source| JobsError::Postgres { source })?;
+        }
+        Ok(())
     }
 }

@@ -67,6 +67,9 @@ pub struct LoadContract {
 	pub target_columns: Vec<String>,
 	pub requires_mapping: bool,
 	pub analyze_after_load: bool,
+	/// Target columns used for the idempotent `ON CONFLICT (..) DO NOTHING`
+	/// guard on the final load (empty when the table has no primary key).
+	pub conflict_columns: Vec<String>,
 	pub sql: String,
 }
 
@@ -133,8 +136,11 @@ pub struct TableTargetPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootstrapOperation {
 	EnsureInternalSchema { schema: String },
+	EnsureStagingSchema { schema: String },
+	EnsureMappingRegistry,
 	EnsureCheckpointTables,
 	EnsureValidationReport,
+	EnsureRunLog,
 }
 
 /// Table-scoped target operations.
@@ -238,8 +244,15 @@ pub fn build_bootstrap_plan(config: &MigrationConfig) -> BootstrapPlan {
 			BootstrapOperation::EnsureInternalSchema {
 				schema: mapping_schema,
 			},
+			BootstrapOperation::EnsureStagingSchema {
+				schema: defaults
+					.and_then(|defaults| defaults.staging_schema.clone())
+					.unwrap_or_else(|| "staging".to_string()),
+			},
+			BootstrapOperation::EnsureMappingRegistry,
 			BootstrapOperation::EnsureCheckpointTables,
 			BootstrapOperation::EnsureValidationReport,
+			BootstrapOperation::EnsureRunLog,
 		],
 	}
 }
@@ -324,6 +337,7 @@ pub fn build_table_plan(config: &MigrationConfig, table_name: &str) -> Result<Ta
 		})?,
 	};
 	let load_columns = load_columns(table, mapping_contract.as_ref());
+	let conflict_columns = target_conflict_columns(table);
 	let load_contract = LoadContract {
 		mode: table_mode_label(table.mode.as_ref()).to_string(),
 		staging_table: staging_table.clone(),
@@ -336,10 +350,12 @@ pub fn build_table_plan(config: &MigrationConfig, table_name: &str) -> Result<Ta
 			.collect(),
 		requires_mapping,
 		analyze_after_load: true,
+		conflict_columns: conflict_columns.clone(),
 		sql: build_load_into_target_sql(&LoadIntoTargetSpec {
 			staging_table: staging_table.clone(),
 			target_table: target_table.clone(),
 			columns: load_columns,
+			conflict_columns,
 		})?,
 	};
 
@@ -549,6 +565,25 @@ fn load_columns(table: &TableConfig, mapping_contract: Option<&MappingContract>)
 	columns
 }
 
+/// Target columns used for the idempotency `ON CONFLICT` guard on the final
+/// load: the target primary key when the table declares one (covers every
+/// mapped mode and direct_copy tables that opt in via `primary_key`), otherwise
+/// none so non-keyed tables append no clause.
+fn target_conflict_columns(table: &TableConfig) -> Vec<String> {
+	table
+		.primary_key
+		.as_ref()
+		.map(|primary_key| vec![primary_key.target.clone()])
+		.or_else(|| {
+			table
+				.columns
+				.iter()
+				.find(|column| matches!(column.kind, Some(ColumnKind::PrimaryKeyMapping)))
+				.map(|column| vec![column.target.clone()])
+		})
+		.unwrap_or_default()
+}
+
 fn mapping_source_column(table: &TableConfig) -> String {
 	table
 		.primary_key
@@ -670,7 +705,10 @@ mod tests {
 		assert_eq!(plan.mapping_schema, "migration");
 		assert_eq!(plan.checkpoint_table, "migration.job_checkpoint");
 		assert_eq!(plan.validation_report_table, "migration.validation_report");
-		assert_eq!(plan.operations.len(), 3);
+		// migration schema, staging schema, mapping_registry, checkpoint,
+		// validation_report, run_log.
+		assert_eq!(plan.operations.len(), 6);
+		assert!(matches!(plan.operations[1], BootstrapOperation::EnsureStagingSchema { .. }));
 		Ok(())
 	}
 

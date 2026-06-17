@@ -3,14 +3,25 @@ use std::error::Error;
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use migrator_config::load_config_str;
 use migrator_engine::{ExecutionMode, MigrationEngine};
+use migrator_jobs::{FileJobsRepository, JobsRepository, Status};
 use migrator_planner::build_plan;
 use mysql::{prelude::Queryable, Opts, Pool};
 use postgres::{Client, NoTls};
+
+/// The live tests all drive the same shared databases, so they must run
+/// sequentially even though cargo runs tests in a binary in parallel.
+fn live_db_guard() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 const MYSQL_ENV: &str = "LIVE_MODE_TEST_MYSQL_DSN";
 const POSTGRES_ENV: &str = "LIVE_MODE_TEST_POSTGRES_DSN";
@@ -77,35 +88,15 @@ tables:
 
 #[test]
 fn live_mode_runs_with_disposable_mysql_and_postgres() -> Result<(), Box<dyn Error>> {
-    if !docker_available() {
-        eprintln!("skipping live disposable-db integration test because docker is unavailable");
+    let _serial = live_db_guard();
+    let Some(databases) = LiveDatabases::resolve()? else {
+        eprintln!(
+            "skipping live integration test: set {MYSQL_ENV} and {POSTGRES_ENV} to running databases, or make docker available"
+        );
         return Ok(());
-    }
-
-    let mysql_container = DisposableContainer::run(
-        "mysql:8.4",
-        &[
-            ("MYSQL_ROOT_PASSWORD", "password"),
-            ("MYSQL_DATABASE", "migrator_live"),
-        ],
-    )?;
-    let postgres_container = DisposableContainer::run(
-        "postgres:16-alpine",
-        &[
-            ("POSTGRES_USER", "postgres"),
-            ("POSTGRES_PASSWORD", "password"),
-            ("POSTGRES_DB", "migrator_live"),
-        ],
-    )?;
-
-    let mysql_dsn = format!(
-        "mysql://root:password@127.0.0.1:{}/migrator_live",
-        mysql_container.host_port(3306)?
-    );
-    let postgres_dsn = format!(
-        "postgres://postgres:password@127.0.0.1:{}/migrator_live?sslmode=disable",
-        postgres_container.host_port(5432)?
-    );
+    };
+    let mysql_dsn = databases.mysql_dsn.clone();
+    let postgres_dsn = databases.postgres_dsn.clone();
 
     wait_for_mysql(&mysql_dsn)?;
     wait_for_postgres(&postgres_dsn)?;
@@ -127,7 +118,7 @@ fn live_mode_runs_with_disposable_mysql_and_postgres() -> Result<(), Box<dyn Err
         .map(|table| (table.table.as_str(), table.chunks))
         .collect::<BTreeMap<_, _>>();
 
-    assert_eq!(prepare.bootstrap.operations.len(), 3);
+    assert_eq!(prepare.bootstrap.operations.len(), 6);
     assert_eq!(chunk_counts.get("users"), Some(&2));
     assert_eq!(chunk_counts.get("transactions"), Some(&3));
     assert_eq!(chunk_counts.get("transaction_items"), Some(&3));
@@ -206,7 +197,196 @@ fn live_mode_runs_with_disposable_mysql_and_postgres() -> Result<(), Box<dyn Err
         .collect::<Vec<_>>();
     assert_eq!(amounts, vec![10, 21, 30]);
 
+    // Idempotency / retry-safety gate (checklist L99, L126, L229, L250): running
+    // the whole pipeline again with a *fresh* checkpoint against the already
+    // migrated target must not duplicate rows or remap any id. The mapping upsert
+    // reuses existing mappings and the final load uses ON CONFLICT DO NOTHING.
+    let user_uuids_before = mapped_user_uuids(&mut client)?;
+
+    let rerun_engine =
+        MigrationEngine::new_with_mode(test_dir.path().join("jobs-rerun.yaml"), ExecutionMode::Live);
+    let rerun_prepare = rerun_engine.prepare(&config, &plan)?;
+    assert_eq!(rerun_prepare.snapshot.done_tables, 0); // fresh checkpoint sees nothing done
+    let rerun = rerun_engine.run(&config, &plan)?;
+    assert_eq!(rerun.snapshot.done_tables, 3);
+
+    assert_eq!(scalar_i64(&mut client, "SELECT count(*) FROM public.users")?, 3);
+    assert_eq!(scalar_i64(&mut client, "SELECT count(*) FROM public.transactions")?, 3);
+    assert_eq!(scalar_i64(&mut client, "SELECT count(*) FROM public.transaction_items")?, 4);
+    assert_eq!(scalar_i64(&mut client, "SELECT count(*) FROM migration.map_users")?, 3);
+    assert_eq!(scalar_i64(&mut client, "SELECT count(*) FROM migration.map_transactions")?, 3);
+    assert_eq!(scalar_i64(&mut client, "SELECT count(*) FROM migration.map_transaction_items")?, 4);
+
+    let user_uuids_after = mapped_user_uuids(&mut client)?;
+    assert_eq!(
+        user_uuids_before, user_uuids_after,
+        "re-running must reuse existing mappings, never remap to new UUIDs"
+    );
+
     Ok(())
+}
+
+/// Old user id -> new UUID pairs from the mapping table, used to prove that a
+/// rerun reuses the same mapping instead of generating a fresh UUID.
+fn mapped_user_uuids(client: &mut Client) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+    Ok(client
+        .query(
+            "SELECT old_id_user::text, new_user_id::text FROM migration.map_users ORDER BY old_id_user",
+            &[],
+        )?
+        .into_iter()
+        .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+        .collect())
+}
+
+/// Validator gate + recoverability (checklist L150, L226, L228, L249): an
+/// orphan source row (FK to a non-existent parent) must make the table fail
+/// validation and persist a `fail` row in the report; and after an injected
+/// failure, `resume` must finish the run without duplicating target rows.
+#[test]
+fn live_mode_orphan_fails_then_resume_recovers() -> Result<(), Box<dyn Error>> {
+    let _serial = live_db_guard();
+    let Some(databases) = LiveDatabases::resolve()? else {
+        eprintln!("skipping live failure-mode test: no databases available");
+        return Ok(());
+    };
+    let mysql_dsn = databases.mysql_dsn.clone();
+    let postgres_dsn = databases.postgres_dsn.clone();
+    wait_for_mysql(&mysql_dsn)?;
+    wait_for_postgres(&postgres_dsn)?;
+    let _mysql_env = EnvVarGuard::set(MYSQL_ENV, &mysql_dsn);
+    let _postgres_env = EnvVarGuard::set(POSTGRES_ENV, &postgres_dsn);
+
+    let config = load_config_str(FIXTURE_CONFIG)?;
+    let plan = build_plan(&config);
+    let mut client = Client::connect(&postgres_dsn, NoTls)?;
+
+    // --- Orphan fixture: an extra transaction whose user is missing. The
+    // required-FK INNER JOIN drops it, so source(4) != target(3) and the count
+    // check must fail the table.
+    seed_mysql_source(&mysql_dsn)?;
+    {
+        let pool = Pool::new(Opts::from_url(&mysql_dsn)?)?;
+        let mut conn = pool.get_conn()?;
+        conn.query_drop(
+            "INSERT INTO transactions (id_transaction, id_user, transaction_date, amount) VALUES (13, 999, '2024-01-03', 9.0)",
+        )?;
+    }
+    seed_postgres_target(&postgres_dsn)?;
+
+    let orphan_dir = TestDir::new("migrator-live-orphan")?;
+    let orphan_engine =
+        MigrationEngine::new_with_mode(orphan_dir.path().join("jobs.yaml"), ExecutionMode::Live);
+    let orphan_result = orphan_engine.run(&config, &plan);
+    assert!(orphan_result.is_err(), "orphan fixture must fail the run");
+    let orphan_error = orphan_result.err().expect("error").to_string();
+    assert!(
+        orphan_error.contains("transactions"),
+        "failure should be attributed to transactions: {orphan_error}"
+    );
+    assert!(
+        scalar_i64(
+            &mut client,
+            "SELECT count(*) FROM migration.validation_report WHERE table_name = 'transactions' AND status = 'fail'"
+        )? >= 1,
+        "a fail row must be persisted for the orphaned table"
+    );
+    // The orphan row was dropped, never written with a NULL/old FK.
+    assert_eq!(scalar_i64(&mut client, "SELECT count(*) FROM public.transactions")?, 3);
+
+    // --- Resume after an injected failure on clean data: rerun only the
+    // incomplete table and never duplicate target rows.
+    seed_mysql_source(&mysql_dsn)?;
+    seed_postgres_target(&postgres_dsn)?;
+    let resume_dir = TestDir::new("migrator-live-resume")?;
+    let repository_path = resume_dir.path().join("jobs.yaml");
+    let resume_engine = MigrationEngine::new_with_mode(&repository_path, ExecutionMode::Live);
+    let first = resume_engine.run(&config, &plan)?;
+    assert_eq!(first.snapshot.done_tables, 3);
+    let tx_after_first = scalar_i64(&mut client, "SELECT count(*) FROM public.transactions")?;
+    assert_eq!(tx_after_first, 3);
+
+    // Inject a failure: force `transactions` (and its chunks) back to retryable.
+    let repository = FileJobsRepository::new(&repository_path);
+    let mut run = repository.load()?;
+    if let Some(job) = run.tables.get_mut("transactions") {
+        job.status = Status::FailedRetryable;
+        job.last_error = Some("injected".to_string());
+        for chunk in job.chunks.values_mut() {
+            chunk.status = Status::FailedRetryable;
+        }
+    }
+    repository.save(&run)?;
+
+    let resumed = resume_engine.resume(&config, &plan)?;
+    assert_eq!(resumed.snapshot.done_tables, 3);
+    assert!(resumed.executed_tables.contains(&"transactions".to_string()));
+    // No duplication after re-processing the failed table.
+    assert_eq!(scalar_i64(&mut client, "SELECT count(*) FROM public.transactions")?, 3);
+    assert_eq!(scalar_i64(&mut client, "SELECT count(*) FROM public.transaction_items")?, 4);
+    assert_eq!(scalar_i64(&mut client, "SELECT count(*) FROM migration.map_transactions")?, 3);
+
+    Ok(())
+}
+
+/// Resolved source/target databases for the live integration test, plus any
+/// disposable containers whose lifetime must outlive the test body.
+struct LiveDatabases {
+    mysql_dsn: String,
+    postgres_dsn: String,
+    _containers: Vec<DisposableContainer>,
+}
+
+impl LiveDatabases {
+    /// Prefer already-running databases supplied via env DSNs (no Docker
+    /// needed); otherwise fall back to disposable Docker containers; otherwise
+    /// signal a skip.
+    fn resolve() -> Result<Option<Self>, Box<dyn Error>> {
+        if let (Ok(mysql_dsn), Ok(postgres_dsn)) =
+            (std::env::var(MYSQL_ENV), std::env::var(POSTGRES_ENV))
+        {
+            if !mysql_dsn.trim().is_empty() && !postgres_dsn.trim().is_empty() {
+                return Ok(Some(Self {
+                    mysql_dsn,
+                    postgres_dsn,
+                    _containers: Vec::new(),
+                }));
+            }
+        }
+
+        if !docker_available() {
+            return Ok(None);
+        }
+
+        let mysql_container = DisposableContainer::run(
+            "mysql:8.4",
+            &[
+                ("MYSQL_ROOT_PASSWORD", "password"),
+                ("MYSQL_DATABASE", "migrator_live"),
+            ],
+        )?;
+        let postgres_container = DisposableContainer::run(
+            "postgres:16-alpine",
+            &[
+                ("POSTGRES_USER", "postgres"),
+                ("POSTGRES_PASSWORD", "password"),
+                ("POSTGRES_DB", "migrator_live"),
+            ],
+        )?;
+        let mysql_dsn = format!(
+            "mysql://root:password@127.0.0.1:{}/migrator_live",
+            mysql_container.host_port(3306)?
+        );
+        let postgres_dsn = format!(
+            "postgres://postgres:password@127.0.0.1:{}/migrator_live?sslmode=disable",
+            postgres_container.host_port(5432)?
+        );
+        Ok(Some(Self {
+            mysql_dsn,
+            postgres_dsn,
+            _containers: vec![mysql_container, postgres_container],
+        }))
+    }
 }
 
 #[derive(Debug)]

@@ -45,7 +45,7 @@ pub struct RunnabilitySummary {
     pub grouped: Vec<String>,
     /// `(table, dependency)` pairs naming a dependency that is not a known table.
     /// Empty for any config that loaded, since config rejects dangling
-    /// `depends_on`; reported for parity with the Go planner summary.
+    /// `depends_on`; surfaced in the plan summary for completeness.
     pub missing_dependencies: Vec<(String, String)>,
     /// Count of tables per resource class.
     pub resource_summary: BTreeMap<String, usize>,

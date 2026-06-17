@@ -1,4 +1,4 @@
-//! Validation planning for source/target parity checks.
+//! Validation planning for source/target consistency checks.
 
 use migrator_config::{ColumnConfig, ColumnKind, MigrationConfig, TableConfig};
 use migrator_sqlbuilder::{quote_mysql_identifier, quote_postgres_identifier, SqlBuilderError};

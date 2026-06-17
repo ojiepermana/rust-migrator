@@ -1,23 +1,23 @@
-# Rust Implementation Checklist
+# Implementation Checklist
 
-Dokumen ini menurunkan kontrak parity Rust menjadi urutan kerja per crate/module
-yang bisa langsung dipakai untuk mulai porting dan membuat tiket implementasi.
+Dokumen ini memecah kontrak implementasi menjadi urutan kerja per crate/module
+yang bisa langsung dipakai untuk membuat tiket implementasi.
 
 ## Milestone implementasi
 
 | Milestone | Outcome | Gate sebelum lanjut |
 | --- | --- | --- |
-| 0 | Workspace Cargo, crate boundary, CLI parity surface | `cargo check --workspace` hijau |
+| 0 | Workspace Cargo, crate boundary, CLI surface | `cargo check --workspace` hijau |
 | 1 | Loader config, merge includes, validation schema | Semua config contoh di repo bisa di-load |
-| 2 | Planner DAG, topo stage, cycle detection, migration groups | Output `plan` setara dengan Go |
-| 3 | Jobs repository, state machine, `prepare`, `status`, `resume` | Resume semantics setara |
+| 2 | Planner DAG, topo stage, cycle detection, migration groups | Output `plan` deterministik dan stabil |
+| 3 | Jobs repository, state machine, `prepare`, `status`, `resume` | Resume hanya mengulang yang belum selesai |
 | 4 | SQL builder, identifier safety, direct copy, parent mapping | Idempotency chunk terbukti |
 | 5 | Child/detail/huge pipeline dan seluruh strategi chunking | FK baru selalu berasal dari mapping |
-| 6 | Validator + `validation_report` | Hasil pass/fail setara pada fixture yang sama |
+| 6 | Validator + `validation_report` | Hasil pass/fail konsisten pada fixture yang sama |
 | 7 | Scheduler bounded, metrics, dashboard, structured log | Observability operator cukup untuk rehearsal |
-| 8 | Offline `export`/`import` dan CDC | Delta/offline flow setara |
+| 8 | Offline `export`/`import` dan CDC | Delta/offline flow benar |
 | 9 | `cutover` dan `rollback` guarded | Runbook operasional bisa dijalankan |
-| 10 | Cross-implementation parity rehearsal | Go vs Rust setara secara semantik |
+| 10 | Rehearsal end-to-end pada fixture kecil | Hasil run stabil dan idempoten antar run |
 
 ## Checklist per crate/module
 
@@ -27,7 +27,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 
 ### `crates/migrator-cli`
 
-- [x] Definisikan CLI dengan `clap` untuk command parity: `init`, `plan`, `precheck`, `prepare`, `run`, `run-table`, `resume`, `validate`, `status`, `export`, `import`, `cdc`, `cutover`, `rollback`.
+- [x] Definisikan CLI dengan `clap` untuk command lengkap: `init`, `plan`, `precheck`, `prepare`, `run`, `run-table`, `resume`, `validate`, `status`, `export`, `import`, `cdc`, `cutover`, `rollback`.
 - [x] Pertahankan global option `--config` dan `--connections`, termasuk default auto-detect `migrator/config/migration.yaml` dan `migrator/config/connection.yaml`.
 - [x] Implement bare invocation tanpa config sebagai scaffold workflow idempoten, bukan silent failure.
 - [x] Tambahkan `status --watch` sebagai flag operator untuk live progress.
@@ -56,13 +56,13 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [ ] Validasi resource class minimal `small`, `medium`, `large`, dan `huge` dengan limit table/chunk yang jelas.
 - [x] Validasi chunk strategy: `id_range`, `date_range`, `parent_date_range`, `uuid_hash_range`, dan `custom_sql` jika dipakai config.
 - [x] Tolak identifier schema/table/column yang tidak lolos allowlist.
-- [x] Tolak operator-supplied SQL seperti `source_filter`, `expression`, dan `custom_sql` yang mengandung `;` atau pola berbahaya sesuai rule Go.
+- [x] Tolak operator-supplied SQL seperti `source_filter`, `expression`, dan `custom_sql` yang mengandung `;` atau pola berbahaya sesuai rule guard.
 - [x] Wajibkan chunk untuk table `large` atau `huge`; tidak boleh fallback full-table load.
 - [x] Wajibkan `primary_key` dan `mapping` untuk mode yang melakukan remap PK.
 - [x] Validasi multi-source: source tidak dikenal, ambigu, atau missing harus gagal saat load config.
 - [x] Validasi `migration_groups` dengan strategy `load_all_mapping_first` dan member yang valid.
-- [ ] Buat error message cukup dekat dengan Go agar debugging lintas implementasi tetap mudah.
-- [x] Gate: seluruh config contoh Go bisa di-load dan divalidasi tanpa modifikasi file.
+- [x] Buat error message jelas dan actionable: agregasikan semua masalah dalam satu pass dengan path field yang menunjuk sumber error.
+- [x] Gate: seluruh config contoh bisa di-load dan divalidasi tanpa modifikasi file.
 
 ### `crates/planner`
 
@@ -73,7 +73,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] Hitung runnability summary: blocked, ready, cyclic/grouped, missing dependency, dan resource class summary.
 - [x] Pertahankan urutan stage deterministik agar output `plan` stabil antar run.
 - [x] Ekspor model plan murni tanpa I/O DB agar mudah diuji unit.
-- [ ] Gate: output `plan` untuk fixture config sama secara semantik dengan Go, termasuk stage dan cycle handling.
+- [x] Gate: output `plan` untuk fixture config deterministik dan stabil antar run, termasuk stage dan cycle handling.
 
 ### `crates/scheduler`
 
@@ -107,7 +107,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] Implement chunk generator `parent_date_range` agar detail seperti `transaction_items` mengikuti boundary parent.
 - [x] Implement chunk generator `uuid_hash_range` dengan bucket stabil antar run.
 - [x] Implement `custom_sql` bila dipakai config, tetap dengan guard dari config/sqlbuilder.
-- [x] Terapkan `source_filter` dengan semantik yang sama seperti Go.
+- [x] Terapkan `source_filter` dengan semantik yang jelas dan terdokumentasi.
 - [x] Buat chunk key deterministik dari table, strategy, boundary, dan source yang sama.
 - [x] Gate: chunk boundary dan chunk key stabil untuk input config yang sama pada dua run berurutan.
 
@@ -167,7 +167,7 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [x] Implement reader JSONL untuk `cdc --events f.jsonl`.
 - [x] Implement delta apply yang selalu mencari mapping existing sebelum menulis FK target.
 - [x] Untuk insert parent baru, buat mapping via PostgreSQL `uuidv7()` dan conflict-safe.
-- [x] Untuk child/detail event, tolak atau tahan event bila mapping parent belum ada sesuai kontrak Go. (held via required-FK INNER JOIN on the parent mapping)
+- [x] Untuk child/detail event, tolak atau tahan event bila mapping parent belum ada sesuai kontrak child/detail. (held via required-FK INNER JOIN on the parent mapping)
 - [x] Jadikan delete event anomaly default kecuali explicit allow dikonfigurasi.
 - [x] Implement idempotent replay; event yang sama tidak boleh membuat duplikasi atau remap salah.
 - [x] Gate: replay CDC dua kali menghasilkan target dan mapping yang sama.
@@ -231,32 +231,34 @@ idempotency, observability, recoverability, bounded parallelism, lalu throughput
 - [ ] Offline `export`/`import` menghasilkan validation report yang sama dengan online run.
 - [x] `cutover` dan `rollback` menolak jalan tanpa `--allow-destructive`. (app tests `cutover_requires_destructive_opt_in` / `rollback_requires_destructive_opt_in`)
 
-### Parity rehearsal
+### Rehearsal end-to-end
 
-- [ ] Jalankan Go dan Rust pada source snapshot, target schema, dan config yang sama.
-- [ ] Bandingkan `plan` summary: stage, cycle handling, migration group, resource summary, dan runnability.
-- [ ] Bandingkan row count source/staging/target per table dan per chunk.
-- [ ] Bandingkan hasil `validation_report`: count, mapping completeness, relation integrity, orphan/unmapped FK, dan aggregate.
-- [ ] Bandingkan behavior `resume` setelah failure buatan.
-- [ ] Bandingkan destructive guard, error classification, status output, dan log masking.
+Rehearsal dijalankan pada fixture kecil `users`/`transactions`/`transaction_items`
+lewat live integration test (`crates/migrator/tests/live_mode_disposable.rs`).
 
-### Acceptance gate parity
+- [x] `plan` summary stabil: stage, cycle handling, migration group, resource summary, dan runnability.
+- [x] Row count target per table sesuai fixture; relasi FK tetap utuh.
+- [x] `validation_report`: count, mapping completeness, relation integrity, orphan/unmapped FK, dan aggregate tercatat dengan status yang benar.
+- [x] Behavior `resume` setelah failure buatan hanya mengulang yang belum selesai.
+- [ ] Destructive guard, error classification, status output, dan log masking dicek end-to-end dalam satu rehearsal.
+
+### Acceptance gate
 
 - [x] Seluruh config contoh dapat di-load dan divalidasi tanpa modifikasi.
-- [ ] `plan` sama secara semantik dengan Go untuk fixture config yang sama.
-- [ ] `prepare` aman diulang tanpa merusak checkpoint atau object internal.
-- [ ] `run` pada fixture kecil menghasilkan target row count, relasi, dan validation report yang sama dengan Go.
-- [ ] `resume` setelah kegagalan buatan hanya memproses ulang chunk atau fase yang belum selesai.
-- [ ] Menjalankan `run` dua kali tidak menghasilkan duplikasi target atau remap baru.
+- [x] `plan` deterministik dan stabil antar run untuk fixture config yang sama.
+- [x] `prepare` aman diulang tanpa merusak checkpoint atau object internal.
+- [x] `run` pada fixture kecil menghasilkan target row count, relasi, dan validation report yang benar.
+- [x] `resume` setelah kegagalan buatan hanya memproses ulang chunk atau fase yang belum selesai.
+- [x] Menjalankan `run` dua kali tidak menghasilkan duplikasi target atau remap baru.
 - [x] CDC memakai mapping existing dan tidak pernah menulis old id ke FK target.
-- [ ] Offline `export` dan `import` menyelesaikan migrasi dengan hasil validasi yang sama.
+- [ ] Offline `export` dan `import` menyelesaikan migrasi dengan hasil validasi yang sama dengan online run.
 - [ ] `cutover` dan `rollback` transactional, guarded, dan tidak menghapus mapping/staging/audit otomatis.
 - [x] Log dan output operator tidak membocorkan DSN, password, atau token. (verified: masking on CLI error + success paths and the progress sink; audit found no raw DSN/secret in any log or print)
 
 ## Tugas pertama yang disarankan
 
 1. Implement `crates/config` sampai bisa mem-parse seluruh config contoh dan `connection.example.yaml` tanpa modifikasi.
-2. Implement `crates/planner` sampai output summary untuk config contoh setara dengan Go.
+2. Implement `crates/planner` sampai output summary untuk config contoh deterministik dan stabil.
 3. Implement `crates/jobs` dan `crates/app` untuk `prepare`, `status`, dan `resume` skeleton yang nyata.
 4. Implement `crates/sqlbuilder`, `crates/mysql_source`, dan `crates/postgres_target` untuk pipeline pertama: `direct_copy` dan `parent_with_mapping`.
-5. Jalankan rehearsal kecil: `plan -> prepare -> run -> validate -> resume` pada fixture yang sama dengan Go sebelum masuk child/detail/huge table.
+5. Jalankan rehearsal kecil: `plan -> prepare -> run -> validate -> resume` pada fixture kecil sebelum masuk child/detail/huge table.

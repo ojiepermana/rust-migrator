@@ -31,6 +31,116 @@ pub struct AppContext {
     pub connections_path: Option<PathBuf>,
 }
 
+/// Where the connection configuration is resolved from for this invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionSource {
+    /// Explicit `--connections` flag.
+    Flag(PathBuf),
+    /// Auto-detected `connection.yaml` on disk.
+    Detected(PathBuf),
+    /// No connection file present; DSNs come from the environment / `.env`.
+    EnvironmentOnly,
+}
+
+impl ConnectionSource {
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Flag(path) => format!("flag:{}", path.display()),
+            Self::Detected(path) => format!("file:{}", path.display()),
+            Self::EnvironmentOnly => "environment".to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Flag(path) | Self::Detected(path) => Some(path),
+            Self::EnvironmentOnly => None,
+        }
+    }
+}
+
+/// Operator bootstrap context built once at startup: the run id, resolved
+/// config path, where connections come from, and the working/scaffold
+/// directories. Built by [`bootstrap`] and threaded into the command dispatch
+/// (checklist `crates/app` bootstrap + operator context).
+#[derive(Debug, Clone)]
+pub struct OperatorContext {
+    pub run_id: String,
+    pub config_path: PathBuf,
+    pub connection_source: ConnectionSource,
+    pub working_directory: PathBuf,
+    pub scaffold_directory: PathBuf,
+}
+
+impl OperatorContext {
+    /// The thin dispatch context consumed by [`App::run`].
+    #[must_use]
+    pub fn app_context(&self) -> AppContext {
+        AppContext {
+            config_path: self.config_path.clone(),
+            connections_path: self.connection_source.path().map(Path::to_path_buf),
+        }
+    }
+
+    /// A single structured line summarizing the operator context, emitted at
+    /// startup so every run is traceable (run id, paths, connection source).
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "operator-context: run_id={} config={} connection_source={} working_dir={} scaffold_dir={}",
+            self.run_id,
+            self.config_path.display(),
+            self.connection_source.label(),
+            self.working_directory.display(),
+            self.scaffold_directory.display(),
+        )
+    }
+}
+
+/// Bootstrap the application: resolve the config path, the connection source,
+/// the working directory, and the scaffold directory, and mint a run id for
+/// this invocation.
+#[must_use]
+pub fn bootstrap(config: Option<PathBuf>, connections: Option<PathBuf>) -> OperatorContext {
+    let config_path = resolve_config_path(config);
+    let connection_source = match connections {
+        Some(path) => ConnectionSource::Flag(path),
+        None => match resolve_connections_path(None, &config_path) {
+            Some(path) => ConnectionSource::Detected(path),
+            None => ConnectionSource::EnvironmentOnly,
+        },
+    };
+    OperatorContext {
+        run_id: new_run_id(),
+        scaffold_directory: scaffold_directory(&config_path),
+        config_path,
+        connection_source,
+        working_directory: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    }
+}
+
+/// Mint a sortable run id, e.g. `run-20260617T052233Z`, unique enough to trace
+/// a single invocation in the structured log.
+#[must_use]
+pub fn new_run_id() -> String {
+    chrono::Utc::now().format("run-%Y%m%dT%H%M%SZ").to_string()
+}
+
+/// The scaffold/workspace directory that owns the config: for
+/// `migrator/config/migration.yaml` this is `migrator`. Falls back to the
+/// config's directory, then the current directory.
+fn scaffold_directory(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .and_then(Path::parent)
+        .filter(|workspace| !workspace.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| config_path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 #[derive(Debug, Clone)]
 pub enum AppCommand {
     Init,
@@ -90,13 +200,21 @@ impl App {
             AppCommand::Prepare => {
                 let loaded = self.load_config(&context)?;
                 let plan = build_plan(&loaded.config);
-                let report = migration_engine(&context, &loaded.config)?.prepare(&loaded.config, &plan)?;
+                let engine = migration_engine(&context, &loaded.config)?;
+                let report = run_engine_blocking(engine, loaded.config.clone(), plan, |engine, config, plan| {
+                    engine.prepare(config, plan)
+                })
+                .await?;
                 Ok(render_prepare_summary(&loaded.config, &report))
             }
             AppCommand::Run => {
                 let loaded = self.load_config(&context)?;
                 let plan = build_plan(&loaded.config);
-                let report = migration_engine(&context, &loaded.config)?.run(&loaded.config, &plan)?;
+                let engine = migration_engine(&context, &loaded.config)?;
+                let report = run_engine_blocking(engine, loaded.config.clone(), plan, |engine, config, plan| {
+                    engine.run(config, plan)
+                })
+                .await?;
                 Ok(render_run_summary("run", &loaded.config, &report))
             }
             AppCommand::RunTable { table } => {
@@ -107,8 +225,12 @@ impl App {
                     .get(&table)
                     .with_context(|| format!("unknown table `{table}` in config"))?;
                 let plan = build_plan(&loaded.config);
-                let report = migration_engine(&context, &loaded.config)?
-                    .run_table(&loaded.config, &plan, &table)?;
+                let engine = migration_engine(&context, &loaded.config)?;
+                let table_for_engine = table.clone();
+                let report = run_engine_blocking(engine, loaded.config.clone(), plan, move |engine, config, plan| {
+                    engine.run_table(config, plan, &table_for_engine)
+                })
+                .await?;
                 Ok(format!(
                     "{} | table_mode={} depends_on={} chunked={}",
                     render_run_summary("run-table", &loaded.config, &report),
@@ -120,7 +242,11 @@ impl App {
             AppCommand::Resume => {
                 let loaded = self.load_config(&context)?;
                 let plan = build_plan(&loaded.config);
-                let report = migration_engine(&context, &loaded.config)?.resume(&loaded.config, &plan)?;
+                let engine = migration_engine(&context, &loaded.config)?;
+                let report = run_engine_blocking(engine, loaded.config.clone(), plan, |engine, config, plan| {
+                    engine.resume(config, plan)
+                })
+                .await?;
                 Ok(render_run_summary("resume", &loaded.config, &report))
             }
             AppCommand::Validate => {
@@ -137,9 +263,12 @@ impl App {
                 let plan = build_plan(&loaded.config);
                 let engine = migration_engine(&context, &loaded.config)?;
                 if watch {
-                    watch_status(&loaded.config, &plan, &engine).await
+                    watch_status(loaded.config.clone(), plan, engine).await
                 } else {
-                    let report = engine.status(&loaded.config, &plan)?;
+                    let report = run_engine_blocking(engine, loaded.config.clone(), plan, |engine, config, plan| {
+                        engine.status(config, plan)
+                    })
+                    .await?;
                     Ok(render_status_summary(&loaded.config, false, &report))
                 }
             }
@@ -199,8 +328,12 @@ impl App {
                     )),
                     ExecutionMode::Live => {
                         let plan = build_plan(&loaded.config);
-                        let applied = cdc_engine(&context, &loaded.config, &events)?
-                            .cdc_apply(&loaded.config, &plan, &events)?;
+                        let engine = cdc_engine(&context, &loaded.config, &events)?;
+                        let events_for_engine = events.clone();
+                        let applied = run_engine_blocking(engine, loaded.config.clone(), plan, move |engine, config, plan| {
+                            engine.cdc_apply(config, plan, &events_for_engine)
+                        })
+                        .await?;
                         Ok(format!(
                             "cdc: mode={} project={} events={} inserts={} updates={} deletes={} mapping_aware={} delete_anomalies={} replay_tables={} replay_ops={} deduplicated={} blocked_deletes={} unmanaged={} applied_tables={} applied_ops={} repository={} status={} tables={}",
                             execution_mode.label(),
@@ -455,9 +588,9 @@ fn render_status_summary(config: &MigrationConfig, watch: bool, report: &EngineS
 }
 
 async fn watch_status(
-    config: &MigrationConfig,
-    plan: &ExecutionPlan,
-    engine: &MigrationEngine,
+    config: MigrationConfig,
+    plan: ExecutionPlan,
+    engine: MigrationEngine,
 ) -> Result<String> {
     let interval = status_watch_interval();
     let max_polls = status_watch_max_polls();
@@ -466,7 +599,13 @@ async fn watch_status(
     let mut poll = 0usize;
 
     loop {
-        let report = engine.status(config, plan)?;
+        let report = run_engine_blocking(
+            engine.clone(),
+            config.clone(),
+            plan.clone(),
+            |engine, config, plan| engine.status(config, plan),
+        )
+        .await?;
         if previous_snapshot.as_ref() != Some(&report.snapshot) || poll == 0 {
             lines.push(render_status_watch_tick(&report, poll));
             previous_snapshot = Some(report.snapshot.clone());
@@ -595,6 +734,31 @@ fn mapping_table_count(config: &MigrationConfig) -> usize {
 
 fn chunked_table_count(config: &MigrationConfig) -> usize {
     config.tables.values().filter(|table| table.chunk.is_some()).count()
+}
+
+/// Run a blocking engine operation off the async runtime.
+///
+/// The engine uses the synchronous `postgres`/`mysql` drivers, which spin up
+/// their own internal runtime via `block_on`. Calling that directly from the
+/// `#[tokio::main]` CLI panics with "Cannot start a runtime from within a
+/// runtime", so all blocking engine work is moved onto a dedicated blocking
+/// thread that is not itself inside the async runtime.
+async fn run_engine_blocking<T, F>(
+    engine: MigrationEngine,
+    config: MigrationConfig,
+    plan: ExecutionPlan,
+    op: F,
+) -> Result<T>
+where
+    F: FnOnce(&MigrationEngine, &MigrationConfig, &ExecutionPlan) -> std::result::Result<T, migrator_engine::EngineError>
+        + Send
+        + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || op(&engine, &config, &plan))
+        .await
+        .map_err(|join_error| anyhow::anyhow!("blocking migration task failed: {join_error}"))?
+        .map_err(anyhow::Error::new)
 }
 
 fn migration_engine(context: &AppContext, config: &MigrationConfig) -> Result<MigrationEngine> {
@@ -775,6 +939,48 @@ mod tests {
         env_lock()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn bootstrap_builds_operator_context_with_explicit_paths() {
+        let operator = bootstrap(
+            Some(PathBuf::from("migrator/config/migration.yaml")),
+            Some(PathBuf::from("/tmp/conn.yaml")),
+        );
+
+        assert_eq!(operator.config_path, PathBuf::from("migrator/config/migration.yaml"));
+        assert_eq!(operator.connection_source, ConnectionSource::Flag(PathBuf::from("/tmp/conn.yaml")));
+        // migrator/config/migration.yaml -> scaffold workspace is `migrator`.
+        assert_eq!(operator.scaffold_directory, PathBuf::from("migrator"));
+        assert!(operator.run_id.starts_with("run-"));
+        assert!(operator.run_id.ends_with('Z'));
+
+        // The dispatch context carries the resolved paths through.
+        let context = operator.app_context();
+        assert_eq!(context.config_path, operator.config_path);
+        assert_eq!(context.connections_path, Some(PathBuf::from("/tmp/conn.yaml")));
+
+        // The summary names every operator field and leaks no secret.
+        let summary = operator.summary();
+        assert!(summary.contains("operator-context: run_id=run-"));
+        assert!(summary.contains("connection_source=flag:/tmp/conn.yaml"));
+        assert!(summary.contains("scaffold_dir=migrator"));
+    }
+
+    #[test]
+    fn bootstrap_reports_environment_only_connection_source() {
+        // A config path with no sibling connection.yaml resolves to env-only.
+        let operator = bootstrap(Some(PathBuf::from("/nonexistent/dir/migration.yaml")), None);
+        assert_eq!(operator.connection_source, ConnectionSource::EnvironmentOnly);
+        assert!(operator.connection_source.path().is_none());
+        assert!(operator.summary().contains("connection_source=environment"));
+    }
+
+    #[test]
+    fn run_ids_are_sortable_timestamps() {
+        let run_id = new_run_id();
+        assert!(run_id.starts_with("run-"));
+        assert_eq!(run_id.len(), "run-YYYYMMDDTHHMMSSZ".len());
     }
 
     #[tokio::test]

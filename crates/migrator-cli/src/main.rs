@@ -2,11 +2,11 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use migrator_app::{load_env_files, resolve_config_path, App, AppCommand, AppContext};
+use migrator_app::{bootstrap, load_env_files, App, AppCommand};
 use migrator_observability::{format_operator_error, init_tracing, mask_secrets};
 
 #[derive(Debug, Parser)]
-#[command(name = "migrator", version, about = "Rust parity scaffold for the migrator")]
+#[command(name = "migrator", version, about = "MySQL -> PostgreSQL migration runner")]
 struct Cli {
     #[arg(long, global = true, env = "MIGRATOR_CONFIG")]
     config: Option<PathBuf>,
@@ -86,10 +86,14 @@ async fn try_main() -> Result<()> {
     init_tracing();
 
     let cli = Cli::parse();
-    let context = AppContext {
-        config_path: resolve_config_path(cli.config),
-        connections_path: cli.connections,
-    };
+    let operator = bootstrap(cli.config, cli.connections);
+    tracing::info!(
+        run_id = %operator.run_id,
+        connection_source = %operator.connection_source.label(),
+        "{}",
+        operator.summary()
+    );
+    let context = operator.app_context();
     let command = cli.command.unwrap_or(Command::Init);
 
     let output = App::default().run(context, command.into()).await?;

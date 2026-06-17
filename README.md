@@ -1,57 +1,65 @@
-# rust-migrator
+# migrator
 
-Scaffold awal untuk rewrite Rust dari `migrator` dengan target parity terhadap
-implementasi Go di root repo ini.
+Workspace Rust untuk migrasi data MySQL → PostgreSQL dengan primary key yang
+diremap ke UUIDv7, eksekusi chunked dan resumable, serta transform set-based
+yang dijalankan di PostgreSQL.
 
-Kontrak parity yang harus diikuti ada di `../docs/rust-port-parity.md`.
-Checklist implementasi awal ada di `docs/implementation-checklist.md`.
+Prioritas desain, berurutan: correctness relasi, idempotency, observability,
+recoverability, bounded parallelism, lalu throughput.
 
-## Tujuan scaffold ini
+Backlog implementasi ada di [docs/implementation-checklist.md](docs/implementation-checklist.md).
 
-- menyediakan workspace Cargo yang mencerminkan pembagian tanggung jawab package Go;
-- menyediakan CLI surface awal dengan subcommand parity;
-- menyediakan crate boundary yang jelas untuk port bertahap;
-- menyediakan titik awal yang bisa di-`cargo check`.
+## Tujuan
 
-Scaffold ini belum menjalankan migrasi data. Fokusnya adalah menyiapkan struktur
-proyek, command surface, dan kontrak antar crate sebelum implementasi logic
-parity dimulai.
+- workspace Cargo yang terbagi menjadi crate-crate dengan tanggung jawab sempit;
+- CLI surface untuk seluruh lifecycle operator;
+- kontrak antar-crate yang jelas agar tiap area bisa dikembangkan dan diuji
+  secara terpisah.
 
 ## Struktur workspace
 
 ```text
-rust-migrator/
+migrator/
   Cargo.toml
   crates/
-    migrator-cli/
-    app/
-    config/
-    planner/
-    scheduler/
-    migrator/
-    mysql_source/
-    postgres_target/
-    sqlbuilder/
-    validator/
-    jobs/
-    cdc/
-    offline/
-    observability/
+    migrator-cli/       # CLI clap, binary `migrator`
+    app/                # dispatcher tipis, bootstrap, operator context
+    config/             # schema YAML, merge include, validasi
+    planner/            # dependency DAG, topo stage, cycle detection
+    scheduler/          # executor tokio bounded + limiter per resource class
+    migrator/           # engine eksekusi (mode record + live)
+    mysql_source/       # koneksi MySQL + chunk generator
+    postgres_target/    # planning bootstrap, staging, mapping, target load
+    sqlbuilder/         # builder SQL set-based yang aman identifier
+    validator/          # cek count / mapping / relasi / orphan / agregat
+    jobs/               # state machine job + repository file/PostgreSQL
+    cdc/                # envelope event CDC + delta apply
+    offline/            # bundle export/import COPY
+    observability/      # structured log, masking, progress, error class
   docs/
     implementation-checklist.md
 ```
 
-## Command awal
+## Command
 
 ```bash
 cargo run -p migrator-cli -- --help
 cargo run -p migrator-cli -- plan
 cargo run -p migrator-cli -- status --watch
+cargo test --workspace
 cargo check --workspace
 ```
 
+Mode eksekusi dipilih lewat `MIGRATOR_EXECUTION_MODE` (`record` membangun dan
+mencatat kontrak SQL; `live` mengeksekusinya ke MySQL + PostgreSQL).
+
 ## Catatan desain
 
-- Binary tetap bernama `migrator` agar surface operator bisa tetap dekat dengan versi Go.
-- Crate internal dipisah agar port dilakukan per area tanggung jawab, bukan satu blob besar.
-- Guard destruktif seperti `cutover` dan `rollback` sudah ditanamkan sejak scaffold.
+- Binary bernama `migrator`; crate dipisah mengikuti lifecycle operator agar
+  pengerjaan bisa per area tanggung jawab.
+- Table large/huge selalu chunked; runtime hanya orkestrasi dan transform besar
+  tetap set-based di PostgreSQL.
+- Command destruktif (`cutover`, `rollback`) menolak jalan tanpa
+  `--allow-destructive`.
+- Secret hanya berasal dari environment atau `connection.yaml` lokal yang
+  di-gitignore; DSN/password/token dimask dari seluruh output.
