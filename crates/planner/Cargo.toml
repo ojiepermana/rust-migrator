@@ -1,7 +1,0 @@
-[package]
-name = "migrator-planner"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-migrator-config = { path = "../config" }

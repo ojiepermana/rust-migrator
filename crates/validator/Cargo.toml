@@ -1,9 +1,0 @@
-[package]
-name = "migrator-validator"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-migrator-config = { path = "../config" }
-migrator-sqlbuilder = { path = "../sqlbuilder" }
-thiserror.workspace = true
